@@ -15,66 +15,41 @@ const ACTIVE_FILE: &str = "chapters/introduction.tex";
 
 pub fn populate(workspace: &mut Workspace) {
     let project = workspace.entries.len();
+    let file = |path: &'static str, icon, size: &'static str, updated: &'static str| SyncFile {
+        path: path.into(),
+        icon,
+        size: size.into(),
+        status: if path == ACTIVE_FILE {
+            Status::Syncing
+        } else {
+            Status::Done
+        },
+        updated: updated.into(),
+    };
     workspace.entries.push(Entry {
         kind: Kind::Project,
         name: "Thesis".into(),
         description: String::new(),
+        files: vec![
+            file("main.tex", IconName::FileCode, "42 KB", "刚刚"),
+            file(ACTIVE_FILE, IconName::FileText, "128 KB", "刚刚"),
+        ],
     });
-    let library = workspace.entries.len();
     workspace.entries.push(Entry {
         kind: Kind::Library,
         name: "论文资料库".into(),
         description: String::new(),
+        files: vec![
+            file(
+                "figures/architecture.svg",
+                IconName::FileImage,
+                "8.4 KB",
+                "2 分钟前",
+            ),
+            file("references.bib", IconName::BookOpen, "36 KB", "5 分钟前"),
+        ],
     });
 
-    let file = |path: &'static str,
-                icon,
-                size: &'static str,
-                updated: &'static str,
-                owner: (Kind, usize)| {
-        SyncFile {
-            owner,
-            path: path.into(),
-            icon,
-            size: size.into(),
-            status: if path == ACTIVE_FILE {
-                Status::Syncing
-            } else {
-                Status::Done
-            },
-            updated: updated.into(),
-        }
-    };
-    workspace.files = vec![
-        file(
-            "main.tex",
-            IconName::FileCode,
-            "42 KB",
-            "刚刚",
-            (Kind::Project, project),
-        ),
-        file(
-            ACTIVE_FILE,
-            IconName::FileText,
-            "128 KB",
-            "刚刚",
-            (Kind::Project, project),
-        ),
-        file(
-            "figures/architecture.svg",
-            IconName::FileImage,
-            "8.4 KB",
-            "2 分钟前",
-            (Kind::Library, library),
-        ),
-        file(
-            "references.bib",
-            IconName::BookOpen,
-            "36 KB",
-            "5 分钟前",
-            (Kind::Library, library),
-        ),
-    ];
     workspace.task = Some(SyncTask {
         project,
         synced: INITIAL,
@@ -111,10 +86,10 @@ fn update(workspace: &mut Workspace, command: Option<&SyncCommand>) -> bool {
     }
     task.can_start = !task.running();
     task.remaining_seconds = Some(seconds_left(task.synced));
-    if let Some(file) = workspace
+    if let Some(file) = workspace.entries[task.project]
         .files
         .iter_mut()
-        .find(|file| file.belongs_to(Kind::Project, task.project) && file.path == ACTIVE_FILE)
+        .find(|file| file.path == ACTIVE_FILE)
     {
         file.status = task.status();
     }
@@ -158,7 +133,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut workspace = Workspace::load(Some(dir.path().join("demo.json")));
         let status = |workspace: &Workspace| {
-            workspace
+            workspace.entries[workspace.task.as_ref().unwrap().project]
                 .files
                 .iter()
                 .find(|file| file.path == ACTIVE_FILE)

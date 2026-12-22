@@ -1,4 +1,8 @@
-use crate::{MainApp, navigator::Page, panel, sync::Status, workspace::Kind};
+use crate::{
+    MainApp, panel,
+    sync::Status,
+    workspace::{Kind, Route},
+};
 use gpui_kit::{
     assets::IconName,
     component::{
@@ -13,7 +17,6 @@ use gpui_kit::{
 };
 
 pub struct SyncFile {
-    pub owner: (Kind, usize),
     pub path: SharedString,
     pub icon: IconName,
     pub size: SharedString,
@@ -22,23 +25,11 @@ pub struct SyncFile {
 }
 
 impl SyncFile {
-    pub fn belongs_to(&self, kind: Kind, index: usize) -> bool {
-        self.owner == (kind, index)
+    fn matches_query(&self, query: &str) -> bool {
+        query.is_empty() || self.path.to_lowercase().contains(query)
     }
 
-    pub fn visible(&self, page: Page, query: &str) -> bool {
-        let included = match page {
-            Page::Projects => self.owner.0 == Kind::Project,
-            Page::Libraries => self.owner.0 == Kind::Library,
-            Page::Entry(kind, index) => self.belongs_to(kind, index),
-            Page::Tasks => self.status != Status::Done,
-            Page::History => self.status == Status::Done,
-            Page::Settings => false,
-        };
-        included && self.path.to_lowercase().contains(query)
-    }
-
-    fn row(&self, first: bool, cx: &App) -> impl IntoElement {
+    fn row(&self, entry_index: usize, first: bool, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
         let time = match self.status {
             Status::Syncing => "正在同步".into(),
@@ -48,7 +39,7 @@ impl SyncFile {
         h_flex()
             .px_4()
             .gap_2()
-            .id((self.path.clone(), self.owner.1))
+            .id((self.path.clone(), entry_index))
             .test_support()
             .role(Role::Row)
             .aria_label(self.path.clone())
@@ -114,9 +105,8 @@ impl FileFilter {
 impl MainApp {
     pub fn has_matching_files(&self, query: &str) -> bool {
         self.workspace
-            .files
-            .iter()
-            .any(|file| file.visible(self.page, query))
+            .files_for(self.route)
+            .any(|(_, file)| file.matches_query(query))
     }
 
     fn filter_button(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -151,15 +141,15 @@ impl MainApp {
         let theme = cx.theme();
         let files: Vec<_> = self
             .workspace
-            .files
-            .iter()
-            .filter(|file| file.visible(self.page, query) && self.filter.includes(file.status))
+            .files_for(self.route)
+            .filter(|(_, file)| file.matches_query(query) && self.filter.includes(file.status))
             .collect();
-        let title = match self.page {
-            Page::Libraries => "最近更新",
-            Page::Entry(Kind::Library, _) => "库文件",
-            Page::Tasks => "当前同步文件",
-            Page::History => "已同步文件",
+        let top_level = self.workspace.top_level_route(self.route);
+        let title = match self.route {
+            Route::Home(Kind::Library) => "最近更新",
+            Route::EntryDetail(_) if top_level == Route::Home(Kind::Library) => "库文件",
+            Route::Tasks => "当前同步文件",
+            Route::History => "已同步文件",
             _ => "最近同步文件",
         };
         let header = h_flex()
@@ -177,7 +167,7 @@ impl MainApp {
                     .text_color(theme.muted_foreground)
                     .child(format!("{} 个文件", files.len())),
             )
-            .when(self.page.section() == Page::Projects, |row| {
+            .when(top_level == Route::Home(Kind::Project), |row| {
                 row.child(self.filter_button(cx))
             });
 
@@ -189,10 +179,12 @@ impl MainApp {
                 .aria_label(title)
                 .overflow_hidden()
                 .when(files.is_empty(), |table| {
-                    let message = match self.page {
-                        Page::Tasks if query.is_empty() => "当前没有待同步文件",
-                        Page::Projects if self.filter == FileFilter::All => "没有匹配的项目或文件",
-                        Page::Libraries => "没有匹配的库或文件",
+                    let message = match self.route {
+                        Route::Tasks if query.is_empty() => "当前没有待同步文件",
+                        Route::Home(Kind::Project) if self.filter == FileFilter::All => {
+                            "没有匹配的项目或文件"
+                        }
+                        Route::Home(Kind::Library) => "没有匹配的库或文件",
                         _ => "没有匹配的文件",
                     };
                     table.child(
@@ -207,7 +199,7 @@ impl MainApp {
                     files
                         .into_iter()
                         .enumerate()
-                        .map(|(i, file)| file.row(i == 0, cx)),
+                        .map(|(i, (index, file))| file.row(index, i == 0, cx)),
                 ),
         )
     }
@@ -215,7 +207,7 @@ impl MainApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileFilter, IconName, Kind, Page, Status, SyncFile};
+    use super::{FileFilter, IconName, Status, SyncFile};
 
     #[test]
     fn paused_files_remain_pending() {
@@ -227,31 +219,16 @@ mod tests {
     }
 
     #[test]
-    fn search_respects_page_and_sync_status() {
-        let mut file = SyncFile {
-            owner: (Kind::Project, 2),
+    fn matches_lowercase_query_against_path() {
+        let file = SyncFile {
             path: "notes/Plan.md".into(),
             icon: IconName::FileText,
             size: "1 KB".into(),
             status: Status::Paused,
             updated: "".into(),
         };
-        assert!(file.visible(Page::Projects, "plan"));
-        assert!(file.visible(Page::Entry(Kind::Project, 2), ".md"));
-        assert!(!file.visible(Page::Entry(Kind::Project, 5), ""));
-        assert!(!file.visible(Page::Libraries, ""));
-        assert!(file.visible(Page::Tasks, "notes"));
-        assert!(!file.visible(Page::History, ""));
-        assert!(file.visible(Page::Projects, ""));
-        assert!(!file.belongs_to(Kind::Library, 2));
-        file.owner = (Kind::Library, 1);
-        assert!(file.visible(Page::Libraries, ""));
-        assert!(!file.visible(Page::Projects, ""));
-        assert!(!file.belongs_to(Kind::Project, 1));
-        file.status = Status::Done;
-        assert!(file.visible(Page::Entry(Kind::Library, 1), ""));
-        assert!(!file.visible(Page::Entry(Kind::Library, 3), ""));
-        assert!(!file.visible(Page::Tasks, ""));
-        assert!(file.visible(Page::History, "plan"));
+        assert!(file.matches_query("plan"));
+        assert!(file.matches_query(""));
+        assert!(!file.matches_query("other"));
     }
 }

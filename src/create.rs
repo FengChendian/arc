@@ -75,21 +75,26 @@ impl CreateForm {
 impl Render for CreateForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (name_label, icon) = match self.kind {
-            Kind::Project => ("项目名称", IconName::Folder),
-            Kind::Library => ("库名称", IconName::Database),
-        };
+        let name_label = SharedString::from(format!("{}名称", self.kind.label()));
         v_flex()
             .gap_4()
             .child(
                 v_flex()
                     .gap_1p5()
-                    .child(div().font_weight(FontWeight::MEDIUM).child(name_label))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(name_label.clone()),
+                    )
                     .child(
                         Input::new(&self.name)
                             .id("new-name")
                             .aria_label(name_label)
-                            .prefix(Icon::new(icon).size_4().text_color(theme.muted_foreground))
+                            .prefix(
+                                Icon::new(self.kind.icon())
+                                    .size_4()
+                                    .text_color(theme.muted_foreground),
+                            )
                             .when(self.error.is_some(), |input| {
                                 input.border_color(theme.danger)
                             }),

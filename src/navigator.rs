@@ -1,4 +1,7 @@
-use crate::{MainApp, workspace::Kind};
+use crate::{
+    MainApp,
+    workspace::{Kind, Route},
+};
 use gpui_kit::{
     assets::IconName,
     component::{
@@ -10,83 +13,6 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Page {
-    Projects,
-    Libraries,
-    Entry(Kind, usize),
-    Tasks,
-    History,
-    Settings,
-}
-
-impl Page {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Projects => "项目",
-            Self::Libraries => "库",
-            Self::Entry(kind, _) => kind.home().label(),
-            Self::Tasks => "同步任务",
-            Self::History => "历史记录",
-            Self::Settings => "设置",
-        }
-    }
-
-    pub fn section(self) -> Self {
-        match self {
-            Self::Entry(kind, _) => kind.home(),
-            _ => self,
-        }
-    }
-
-    pub fn home_kind(self) -> Option<Kind> {
-        match self {
-            Self::Projects => Some(Kind::Project),
-            Self::Libraries => Some(Kind::Library),
-            _ => None,
-        }
-    }
-
-    pub fn search_hint(self, workspace: &crate::workspace::Workspace) -> Option<&'static str> {
-        match self {
-            Self::Projects if workspace.files.iter().any(|f| f.visible(self, "")) => {
-                Some("搜索项目或文件…")
-            }
-            Self::Libraries if workspace.files.iter().any(|f| f.visible(self, "")) => {
-                Some("搜索库或文件…")
-            }
-            Self::Projects => Some("搜索项目…"),
-            Self::Libraries => Some("搜索库…"),
-            Self::Settings => None,
-            _ => workspace
-                .files
-                .iter()
-                .any(|f| f.visible(self, ""))
-                .then_some("搜索文件…"),
-        }
-    }
-
-    pub fn open(
-        self,
-        cx: &Context<MainApp>,
-    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
-        cx.listener(move |app, _, window, cx| {
-            if app.page != self {
-                app.page = self;
-                app.home_scroll.set_offset(Point::default());
-                app.filter = crate::files::FileFilter::All;
-                app.search.update(cx, |state, cx| {
-                    state.set_value("", window, cx);
-                    if let Some(hint) = self.search_hint(&app.workspace) {
-                        state.set_placeholder(hint, window, cx);
-                    }
-                });
-                cx.notify();
-            }
-        })
-    }
-}
 
 fn count_badge(count: usize, cx: &App) -> Div {
     div()
@@ -100,12 +26,13 @@ fn count_badge(count: usize, cx: &App) -> Div {
 
 impl MainApp {
     pub fn sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let item = |page: Page, icon: IconName| {
-            SidebarMenuItem::new(page.label())
+        let active = self.workspace.top_level_route(self.route);
+        let item = |route: Route, icon: IconName| {
+            SidebarMenuItem::new(self.workspace.label(route))
                 .icon(Icon::new(icon).size_4())
                 .min_h(px(34.))
-                .active(self.page.section() == page)
-                .on_click(page.open(cx))
+                .active(active == route)
+                .on_click(cx.listener(move |app, _, window, cx| app.navigate(route, window, cx)))
         };
 
         // Extend the rules through the sidebar's built-in padding.
@@ -158,7 +85,11 @@ impl MainApp {
                 .w(rems(0.75 + 0.5 * digits as f32))
                 .justify_center()
         };
-        let tasks = item(Page::Tasks, IconName::RefreshCw);
+        let home = |kind: Kind, count| {
+            item(Route::Home(kind), kind.icon())
+                .suffix(move |_, cx| suffix_column().child(count_badge(count, cx)))
+        };
+        let tasks = item(Route::Tasks, IconName::RefreshCw);
         let tasks = tasks.when(
             self.workspace
                 .task
@@ -172,19 +103,13 @@ impl MainApp {
         );
         let menu = SidebarMenu::new()
             .gap_1()
-            .child(
-                item(Page::Projects, IconName::Folder)
-                    .suffix(move |_, cx| suffix_column().child(count_badge(projects, cx))),
-            )
-            .child(
-                item(Page::Libraries, IconName::Database)
-                    .suffix(move |_, cx| suffix_column().child(count_badge(libraries, cx))),
-            )
+            .child(home(Kind::Project, projects))
+            .child(home(Kind::Library, libraries))
             .child(tasks)
-            .child(item(Page::History, IconName::Clock));
+            .child(item(Route::History, IconName::Clock));
 
         let settings = SidebarMenu::new()
-            .child(item(Page::Settings, IconName::Settings))
+            .child(item(Route::Settings, IconName::Settings))
             .collapsed(self.collapsed);
         let footer = div()
             .flex_1()
@@ -202,17 +127,5 @@ impl MainApp {
             .header(header)
             .child(SidebarGroup::new("工作区").child(menu))
             .footer(footer)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Kind, Page};
-
-    #[test]
-    fn details_keep_their_parent_navigation() {
-        assert_eq!(Page::Entry(Kind::Project, 0).section(), Page::Projects);
-        assert_eq!(Page::Entry(Kind::Library, 1).section(), Page::Libraries);
-        assert_eq!(Page::Tasks.section(), Page::Tasks);
     }
 }

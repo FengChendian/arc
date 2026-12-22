@@ -18,9 +18,8 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use navigator::Page;
 use sync::Status;
-use workspace::{Kind, Workspace};
+use workspace::{Kind, Route, Workspace};
 
 const WINDOW_TITLE: &str = if cfg!(feature = "demo") {
     "Arc · 演示模式"
@@ -28,10 +27,19 @@ const WINDOW_TITLE: &str = if cfg!(feature = "demo") {
     "Arc"
 };
 
+impl Kind {
+    fn icon(self) -> IconName {
+        match self {
+            Self::Project => IconName::Folder,
+            Self::Library => IconName::Database,
+        }
+    }
+}
+
 struct MainApp {
     workspace: Workspace,
     home_scroll: ScrollHandle,
-    page: Page,
+    route: Route,
     collapsed: bool,
     search: Entity<InputState>,
     filter: FileFilter,
@@ -41,10 +49,10 @@ impl MainApp {
     fn new(workspace: Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
         #[cfg(feature = "demo")]
         demo::subscribe(cx);
-        let page = Page::Projects;
+        let route = Route::Home(Kind::Project);
         let search = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(page.search_hint(&workspace).unwrap_or_default())
+                .placeholder(workspace.search_hint(route).unwrap_or_default())
         });
         cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -56,37 +64,57 @@ impl MainApp {
         Self {
             workspace,
             home_scroll: ScrollHandle::new(),
-            page,
+            route,
             collapsed: false,
             search,
             filter: FileFilter::All,
         }
     }
 
-    fn title(&self, page: Page) -> SharedString {
-        match page {
-            Page::Entry(_, index) => self.workspace.entries[index].name.clone().into(),
-            _ => page.label().into(),
+    fn navigate(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
+        if self.route == route {
+            return;
+        }
+
+        self.route = route;
+        self.home_scroll.set_offset(Point::default());
+        self.filter = FileFilter::All;
+        self.search.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            if let Some(hint) = self.workspace.search_hint(route) {
+                state.set_placeholder(hint, window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    fn title(&self, route: Route) -> SharedString {
+        match route {
+            Route::EntryDetail(index) => self.workspace.entries[index].name.clone().into(),
+            _ => self.workspace.label(route).into(),
         }
     }
 
     fn toolbar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let parent = self.page.section();
+        let parent = self.workspace.top_level_route(self.route);
         let breadcrumb = h_flex()
             .flex_1()
             .min_w_0()
             .gap_2()
             .text_lg()
-            .when(parent != self.page, |row| {
+            .when(parent != self.route, |row| {
+                let label = self.workspace.label(parent);
                 row.child(
                     base::Button::new("back")
-                        .accessibility_label(format!("返回{}", parent.label()))
+                        .accessibility_label(format!("返回{label}"))
                         .text_color(theme.muted_foreground)
                         .cursor_pointer()
                         .hover(|btn| btn.text_color(theme.foreground))
-                        .child(parent.label())
-                        .on_click(parent.open(cx)),
+                        .child(label)
+                        .on_click(
+                            cx.listener(move |app, _, window, cx| app.navigate(parent, window, cx)),
+                        ),
                 )
                 .child(div().text_color(theme.muted_foreground).child("/"))
             })
@@ -94,7 +122,7 @@ impl MainApp {
                 div()
                     .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.title(self.page)),
+                    .child(self.title(self.route)),
             );
 
         let search_width = if !self.collapsed && window.viewport_size().width < px(1020.) {
@@ -102,9 +130,9 @@ impl MainApp {
         } else {
             280.
         };
-        let task = match self.page {
-            Page::Entry(Kind::Project, index) => self.workspace.task_for(index),
-            Page::Tasks => self.workspace.task.as_ref(),
+        let task = match self.route {
+            Route::EntryDetail(index) => self.workspace.task_for(index),
+            Route::Tasks => self.workspace.task.as_ref(),
             _ => None,
         };
         h_flex()
@@ -115,7 +143,7 @@ impl MainApp {
             .px_6()
             .gap_2()
             .child(breadcrumb)
-            .when_some(self.page.search_hint(&self.workspace), |row, hint| {
+            .when_some(self.workspace.search_hint(self.route), |row, hint| {
                 row.child(
                     Input::new(&self.search)
                         .id("search")
@@ -129,8 +157,9 @@ impl MainApp {
                         .w(px(search_width)),
                 )
             })
-            .when_some(self.page.home_kind(), |row, kind| {
-                row.child(self.create_button(kind, cx))
+            .map(|row| match self.route {
+                Route::Home(kind) => row.child(self.create_button(kind, cx)),
+                _ => row,
             })
             .when_some(task, |row, task| row.child(task.actions(cx)))
     }
@@ -138,22 +167,10 @@ impl MainApp {
     fn entry(&self, index: usize, cx: &Context<Self>) -> impl IntoElement {
         let entry = &self.workspace.entries[index];
         let title = &entry.name;
-        let destination = Page::Entry(entry.kind, index);
+        let destination = Route::EntryDetail(index);
         let theme = cx.theme();
-        let icon = match entry.kind {
-            Kind::Project => IconName::Folder,
-            Kind::Library => IconName::Database,
-        };
-        let files = self
-            .workspace
-            .files
-            .iter()
-            .filter(|file| file.belongs_to(entry.kind, index));
-        let count = files.clone().count();
-        let task = match entry.kind {
-            Kind::Project => self.workspace.task_for(index),
-            Kind::Library => None,
-        };
+        let count = entry.files.len();
+        let task = self.workspace.task_for(index);
         let description = if let Some(task) = task {
             task.description()
         } else {
@@ -165,7 +182,7 @@ impl MainApp {
         };
         let completed = count > 0
             && task.is_none()
-            && files.into_iter().all(|file| file.status == Status::Done);
+            && entry.files.iter().all(|file| file.status == Status::Done);
         base::Button::new(("entry", index))
             .accessibility_label(format!("打开{title}"))
             .w_full()
@@ -188,7 +205,7 @@ impl MainApp {
                     .rounded(theme.radius_lg)
                     .bg(theme.blue.opacity(0.09))
                     .text_color(theme.blue)
-                    .child(Icon::new(icon).size_6()),
+                    .child(Icon::new(entry.kind.icon()).size_6()),
             )
             .child(
                 v_flex()
@@ -216,7 +233,7 @@ impl MainApp {
                     .size_4()
                     .text_color(theme.muted_foreground),
             )
-            .on_click(destination.open(cx))
+            .on_click(cx.listener(move |app, _, window, cx| app.navigate(destination, window, cx)))
     }
 
     fn home(&self, body: Div, kind: Kind, query: &str, cx: &Context<Self>) -> Div {
@@ -248,17 +265,13 @@ impl MainApp {
             return body.child(self.file_list(query, cx));
         }
         body.when(entries.is_empty() && !self.workspace.load_failed, |body| {
-            let icon = match kind {
-                Kind::Project => IconName::Folder,
-                Kind::Library => IconName::Database,
-            };
-            let label = kind.home().label();
+            let label = kind.label();
             let message = if query.is_empty() {
                 format!("还没有{label}，点击右上角「{}」开始。", kind.create_label())
             } else {
                 format!("没有匹配的{label}")
             };
-            body.child(empty_state(icon, message, cx))
+            body.child(empty_state(kind.icon(), message, cx))
         })
     }
 
@@ -283,11 +296,11 @@ impl MainApp {
     fn content(&self, cx: &Context<Self>) -> Div {
         let body = v_flex().p_6().gap_6().flex_shrink_0();
         let query = self.search.read(cx).value().trim().to_lowercase();
-        match self.page {
-            Page::Projects => self.home(body, Kind::Project, &query, cx),
-            Page::Libraries => self.home(body, Kind::Library, &query, cx),
-            Page::Entry(kind, index) => {
+        match self.route {
+            Route::Home(kind) => self.home(body, kind, &query, cx),
+            Route::EntryDetail(index) => {
                 let entry = &self.workspace.entries[index];
+                let kind = entry.kind;
                 let body = body.when(!entry.description.is_empty(), |body| {
                     body.child(
                         div()
@@ -295,31 +308,21 @@ impl MainApp {
                             .child(entry.description.clone()),
                     )
                 });
-                let body = match kind {
-                    Kind::Project => {
-                        body.when_some(self.workspace.task_for(index), |body, task| {
-                            body.child(task.summary(cx))
-                                .child(task.progress(&entry.name, cx))
-                        })
-                    }
-                    Kind::Library => body,
-                };
+                let body = body.when_some(self.workspace.task_for(index), |body, task| {
+                    body.child(task.summary(cx))
+                        .child(task.progress(&entry.name, cx))
+                });
                 if self.has_matching_files("") {
                     body.child(self.file_list(&query, cx))
                 } else {
-                    let icon = if kind == Kind::Project {
-                        IconName::Folder
-                    } else {
-                        IconName::Database
-                    };
                     body.child(empty_state(
-                        icon,
-                        format!("这个{}还没有文件", kind.home().label()),
+                        kind.icon(),
+                        format!("这个{}还没有文件", kind.label()),
                         cx,
                     ))
                 }
             }
-            Page::Tasks => {
+            Route::Tasks => {
                 let body = body.when_some(self.workspace.task.as_ref(), |body, task| {
                     body.child(task.progress(&self.workspace.entries[task.project].name, cx))
                 });
@@ -329,9 +332,9 @@ impl MainApp {
                     body.child(empty_state(IconName::RefreshCw, "暂无同步任务", cx))
                 }
             }
-            Page::History if self.has_matching_files("") => body.child(self.file_list(&query, cx)),
-            Page::History => body.child(empty_state(IconName::Clock, "暂无同步记录", cx)),
-            Page::Settings => body.child(self.settings(cx)),
+            Route::History if self.has_matching_files("") => body.child(self.file_list(&query, cx)),
+            Route::History => body.child(empty_state(IconName::Clock, "暂无同步记录", cx)),
+            Route::Settings => body.child(self.settings(cx)),
         }
     }
 }
@@ -371,11 +374,11 @@ impl Render for MainApp {
                     .child(self.toolbar(window, cx))
                     .child(
                         div()
-                            .id(format!("page-{:?}", self.page))
+                            .id(format!("page-{:?}", self.route))
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
-                            .when(self.page.home_kind().is_some(), |view| {
+                            .when(matches!(self.route, Route::Home(_)), |view| {
                                 view.track_scroll(&self.home_scroll)
                             })
                             .child(self.content(cx)),
