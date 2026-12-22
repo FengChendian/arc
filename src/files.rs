@@ -1,6 +1,6 @@
 use crate::{
     MainApp, panel,
-    sync::Status,
+    tasks::Status,
     workspace::{Kind, Route},
 };
 use gpui_kit::{

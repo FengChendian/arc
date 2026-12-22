@@ -1,6 +1,6 @@
 use crate::{
     files::SyncFile,
-    sync::{Status, SyncTask},
+    tasks::{Status, SyncTask},
 };
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::PathBuf};

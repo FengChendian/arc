@@ -3,7 +3,7 @@ mod create;
 mod demo;
 mod files;
 mod navigator;
-mod sync;
+mod tasks;
 mod workspace;
 
 use files::FileFilter;
@@ -18,7 +18,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use sync::Status;
+use tasks::Status;
 use workspace::{Kind, Route, Workspace};
 
 const WINDOW_TITLE: &str = if cfg!(feature = "demo") {

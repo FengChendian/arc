@@ -2,7 +2,7 @@
 use crate::{
     MainApp,
     files::SyncFile,
-    sync::{Status, SyncCommand, SyncTask},
+    tasks::{Status, SyncCommand, SyncTask},
     workspace::{Entry, Kind, Workspace},
 };
 use gpui_kit::{Context, Task, assets::IconName};
