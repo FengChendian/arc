@@ -13,6 +13,19 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
+use std::sync::{Arc, LazyLock};
+
+fn app_icon(dark: bool) -> Arc<Image> {
+    fn load(format: ImageFormat, bytes: &[u8]) -> Arc<Image> {
+        Arc::new(Image::from_bytes(format, bytes.to_vec()))
+    }
+
+    static DARK: LazyLock<Arc<Image>> =
+        LazyLock::new(|| load(ImageFormat::Ico, include_bytes!("../assets/icon.ico")));
+    static LIGHT: LazyLock<Arc<Image>> =
+        LazyLock::new(|| load(ImageFormat::Svg, include_bytes!("../assets/icon-light.svg")));
+    Arc::clone(if dark { &DARK } else { &LIGHT })
+}
 
 fn count_badge(count: usize, cx: &App) -> Div {
     div()
@@ -48,11 +61,7 @@ impl MainApp {
             .gap_2()
             .when(!self.collapsed, |row| {
                 row.pl_5()
-                    .child(
-                        Icon::new(IconName::RefreshCw)
-                            .size_6()
-                            .text_color(cx.theme().blue),
-                    )
+                    .child(img(app_icon(cx.theme().is_dark())).size_7().flex_shrink_0())
                     .child(
                         div()
                             .flex_1()

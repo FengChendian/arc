@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="tile" x2="75%" y2="100%">
+      <stop stop-color="#e9f8ff"/>
+      <stop offset="1" stop-color="#d6e5ff"/>
+    </linearGradient>
+    <linearGradient id="arc" gradientUnits="userSpaceOnUse" x1="128" y1="37" x2="128" y2="219">
+      <stop stop-color="#009caa"/>
+      <stop offset="1" stop-color="#245bea"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="244" height="244" rx="58" fill="url(#tile)" stroke="#c3d8f7" stroke-width="4"/>
+  <path d="M162.74 62.66 A74 74 0 1 0 198.38 150.87" fill="none" stroke="url(#arc)" stroke-width="34" stroke-linecap="round"/>
+  <circle cx="196" cy="95" r="19" fill="#17294b"/>
+</svg>
