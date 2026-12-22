@@ -50,8 +50,10 @@ impl Page {
 
     pub fn search_hint(self, workspace: &crate::workspace::Workspace) -> Option<&'static str> {
         match self {
-            Self::Projects if !workspace.files.is_empty() => Some("搜索项目或文件…"),
-            Self::Libraries if workspace.files.iter().any(|f| f.library.is_some()) => {
+            Self::Projects if workspace.files.iter().any(|f| f.visible(self, "")) => {
+                Some("搜索项目或文件…")
+            }
+            Self::Libraries if workspace.files.iter().any(|f| f.visible(self, "")) => {
                 Some("搜索库或文件…")
             }
             Self::Projects => Some("搜索项目…"),

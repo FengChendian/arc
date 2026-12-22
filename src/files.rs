@@ -13,8 +13,7 @@ use gpui_kit::{
 };
 
 pub struct SyncFile {
-    pub project: usize,
-    pub library: Option<usize>,
+    pub owner: (Kind, usize),
     pub path: SharedString,
     pub icon: IconName,
     pub size: SharedString,
@@ -24,16 +23,13 @@ pub struct SyncFile {
 
 impl SyncFile {
     pub fn belongs_to(&self, kind: Kind, index: usize) -> bool {
-        match kind {
-            Kind::Project => self.project == index,
-            Kind::Library => self.library == Some(index),
-        }
+        self.owner == (kind, index)
     }
 
     pub fn visible(&self, page: Page, query: &str) -> bool {
         let included = match page {
-            Page::Projects => true,
-            Page::Libraries => self.library.is_some(),
+            Page::Projects => self.owner.0 == Kind::Project,
+            Page::Libraries => self.owner.0 == Kind::Library,
             Page::Entry(kind, index) => self.belongs_to(kind, index),
             Page::Tasks => self.status != Status::Done,
             Page::History => self.status == Status::Done,
@@ -52,7 +48,7 @@ impl SyncFile {
         h_flex()
             .px_4()
             .gap_2()
-            .id((self.path.clone(), self.project))
+            .id((self.path.clone(), self.owner.1))
             .test_support()
             .role(Role::Row)
             .aria_label(self.path.clone())
@@ -233,8 +229,7 @@ mod tests {
     #[test]
     fn search_respects_page_and_sync_status() {
         let mut file = SyncFile {
-            project: 2,
-            library: None,
+            owner: (Kind::Project, 2),
             path: "notes/Plan.md".into(),
             icon: IconName::FileText,
             size: "1 KB".into(),
@@ -247,7 +242,12 @@ mod tests {
         assert!(!file.visible(Page::Libraries, ""));
         assert!(file.visible(Page::Tasks, "notes"));
         assert!(!file.visible(Page::History, ""));
-        file.library = Some(1);
+        assert!(file.visible(Page::Projects, ""));
+        assert!(!file.belongs_to(Kind::Library, 2));
+        file.owner = (Kind::Library, 1);
+        assert!(file.visible(Page::Libraries, ""));
+        assert!(!file.visible(Page::Projects, ""));
+        assert!(!file.belongs_to(Kind::Project, 1));
         file.status = Status::Done;
         assert!(file.visible(Page::Entry(Kind::Library, 1), ""));
         assert!(!file.visible(Page::Entry(Kind::Library, 3), ""));

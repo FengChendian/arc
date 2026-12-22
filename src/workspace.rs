@@ -86,13 +86,6 @@ impl Workspace {
         self.task.as_ref().filter(|task| task.project == project)
     }
 
-    pub fn linked_project(&self, library: usize) -> Option<usize> {
-        self.files
-            .iter()
-            .find(|f| f.library == Some(library))
-            .map(|f| f.project)
-    }
-
     pub fn create(
         &mut self,
         kind: Kind,

@@ -161,14 +161,6 @@ impl MainApp {
             if !entry.description.is_empty() {
                 text.push_str(&format!("  ·  {}", entry.description));
             }
-            if entry.kind == Kind::Library
-                && let Some(project) = self.workspace.linked_project(index)
-            {
-                text.push_str(&format!(
-                    "  ·  关联项目  {}",
-                    self.workspace.entries[project].name
-                ));
-            }
             text
         };
         let completed = count > 0
@@ -312,7 +304,7 @@ impl MainApp {
                     }
                     Kind::Library => body,
                 };
-                let body = if self.has_matching_files("") {
+                if self.has_matching_files("") {
                     body.child(self.file_list(&query, cx))
                 } else {
                     let icon = if kind == Kind::Project {
@@ -325,23 +317,7 @@ impl MainApp {
                         format!("这个{}还没有文件", kind.home().label()),
                         cx,
                     ))
-                };
-                if kind == Kind::Library
-                    && let Some(project) = self.workspace.linked_project(index)
-                {
-                    return body.child(
-                        v_flex()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("关联项目"),
-                            )
-                            .child(self.entry(project, cx)),
-                    );
                 }
-                body
             }
             Page::Tasks => {
                 let body = body.when_some(self.workspace.task.as_ref(), |body, task| {

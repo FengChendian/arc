@@ -27,38 +27,52 @@ pub fn populate(workspace: &mut Workspace) {
         description: String::new(),
     });
 
-    let file =
-        |path: &'static str, icon, size: &'static str, updated: &'static str, in_library: bool| {
-            SyncFile {
-                project,
-                library: in_library.then_some(library),
-                path: path.into(),
+    let file = |path: &'static str,
                 icon,
-                size: size.into(),
-                status: if path == ACTIVE_FILE {
-                    Status::Syncing
-                } else {
-                    Status::Done
-                },
-                updated: updated.into(),
-            }
-        };
+                size: &'static str,
+                updated: &'static str,
+                owner: (Kind, usize)| {
+        SyncFile {
+            owner,
+            path: path.into(),
+            icon,
+            size: size.into(),
+            status: if path == ACTIVE_FILE {
+                Status::Syncing
+            } else {
+                Status::Done
+            },
+            updated: updated.into(),
+        }
+    };
     workspace.files = vec![
-        file("main.tex", IconName::FileCode, "42 KB", "刚刚", false),
-        file(ACTIVE_FILE, IconName::FileText, "128 KB", "刚刚", false),
+        file(
+            "main.tex",
+            IconName::FileCode,
+            "42 KB",
+            "刚刚",
+            (Kind::Project, project),
+        ),
+        file(
+            ACTIVE_FILE,
+            IconName::FileText,
+            "128 KB",
+            "刚刚",
+            (Kind::Project, project),
+        ),
         file(
             "figures/architecture.svg",
             IconName::FileImage,
             "8.4 KB",
             "2 分钟前",
-            true,
+            (Kind::Library, library),
         ),
         file(
             "references.bib",
             IconName::BookOpen,
             "36 KB",
             "5 分钟前",
-            true,
+            (Kind::Library, library),
         ),
     ];
     workspace.task = Some(SyncTask {
@@ -100,7 +114,7 @@ fn update(workspace: &mut Workspace, command: Option<&SyncCommand>) -> bool {
     if let Some(file) = workspace
         .files
         .iter_mut()
-        .find(|file| file.project == task.project && file.path == ACTIVE_FILE)
+        .find(|file| file.belongs_to(Kind::Project, task.project) && file.path == ACTIVE_FILE)
     {
         file.status = task.status();
     }
