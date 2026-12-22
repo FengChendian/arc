@@ -419,7 +419,7 @@ impl Render for MainApp {
 }
 
 fn main() {
-    application().with_assets(assets::Assets).run(|cx| {
+    application().with_assets(assets::AllAssets).run(|cx| {
         init(cx);
         let bounds = Bounds::centered(None, size(px(1200.), px(700.)), cx);
         let options = WindowOptions {

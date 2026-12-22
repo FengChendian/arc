@@ -149,23 +149,34 @@ impl MainApp {
 
         let projects = self.workspace.count(Kind::Project);
         let libraries = self.workspace.count(Kind::Library);
+        // Reserve the same trailing column even when the counts have different lengths.
+        let digits = projects.max(libraries).to_string().len();
+        let suffix_column = move || {
+            h_flex()
+                .w(rems(0.75 + 0.5 * digits as f32))
+                .justify_center()
+        };
         let tasks = item(Page::Tasks, IconName::RefreshCw);
         let tasks = tasks.when(
             self.workspace
                 .task
                 .as_ref()
                 .is_some_and(|task| task.running()),
-            |item| item.suffix(|_, cx| div().size_2().rounded_full().bg(cx.theme().blue)),
+            |item| {
+                item.suffix(move |_, cx| {
+                    suffix_column().child(div().size_2().rounded_full().bg(cx.theme().blue))
+                })
+            },
         );
         let menu = SidebarMenu::new()
             .gap_1()
             .child(
                 item(Page::Projects, IconName::Folder)
-                    .suffix(move |_, cx| count_badge(projects, cx)),
+                    .suffix(move |_, cx| suffix_column().child(count_badge(projects, cx))),
             )
             .child(
                 item(Page::Libraries, IconName::Database)
-                    .suffix(move |_, cx| count_badge(libraries, cx)),
+                    .suffix(move |_, cx| suffix_column().child(count_badge(libraries, cx))),
             )
             .child(tasks)
             .child(item(Page::History, IconName::Clock));
