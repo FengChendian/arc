@@ -3,5 +3,13 @@ name = "arc"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Run the local UI demo with cargo run --features demo.
+demo = []
+
 [dependencies]
+dirs = "6"
 gpui-kit = "1.1.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
