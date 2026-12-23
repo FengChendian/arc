@@ -1,4 +1,5 @@
 use super::{Binding, LOCAL, Origin, Result, UNSAFE, Version, local::is_link};
+use crate::workspace::Workspace;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -23,6 +24,23 @@ struct Snapshot<T> {
     prefix: String,
     initial: Option<Origin>,
     versions: T,
+}
+
+impl Workspace {
+    pub fn restore_bindings(&mut self) {
+        let mut migrated = false;
+        for entry in &mut self.entries {
+            if let Some(binding) = &mut entry.binding {
+                let legacy = binding.legacy.is_some();
+                binding.error = binding.load_snapshot().err().map(str::to_owned);
+                migrated |= legacy && binding.error.is_none();
+                entry.files = binding.files();
+            }
+        }
+        if migrated && self.save().is_err() {
+            self.load_failed = true;
+        }
+    }
 }
 
 impl Binding {
@@ -50,12 +68,8 @@ impl Binding {
         }
     }
 
-    pub(crate) fn needs_migration(&self) -> bool {
-        self.legacy.is_some()
-    }
-
-    pub(crate) fn load_snapshot(&mut self) -> Result<()> {
-        let create = self.initial.is_some() || self.needs_migration();
+    pub(super) fn load_snapshot(&mut self) -> Result<()> {
+        let create = self.initial.is_some() || self.legacy.is_some();
         let path = self.snapshot_path(create)?;
         match fs::File::open(&path) {
             Ok(file) => {

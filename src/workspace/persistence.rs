@@ -42,18 +42,7 @@ impl Workspace {
         crate::demo::populate(&mut workspace);
         workspace.local_start = workspace.entries.len();
         workspace.entries.extend(result.unwrap_or_default());
-        let mut migrated = false;
-        for entry in &mut workspace.entries {
-            if let Some(binding) = &mut entry.binding {
-                let legacy = binding.needs_migration();
-                binding.error = binding.load_snapshot().err().map(str::to_owned);
-                migrated |= legacy && binding.error.is_none();
-                entry.files = binding.files();
-            }
-        }
-        if migrated && workspace.save().is_err() {
-            workspace.load_failed = true;
-        }
+        workspace.restore_bindings();
         workspace
     }
 
@@ -75,17 +64,8 @@ impl Workspace {
             return Err("无法修改内置演示配置");
         }
         let old_id = old.and_then(|s| s.credential_id);
-        if let Some(old) = old
-            && self
-                .entries
-                .iter()
-                .filter_map(|e| e.binding.as_ref())
-                .any(|b| Some(b.storage_id) == old.id())
-            && value.as_ref().is_none_or(|v| {
-                v.bucket != old.bucket || v.endpoint != old.endpoint || v.region != old.region
-            })
-        {
-            return Err("该存储已关联项目或库，不能移除或更改服务地址、区域和 Bucket");
+        if let Some(old) = old {
+            self.validate_storage_change(old, value.as_ref())?;
         }
         let mut next = self.storage.clone();
         let mut new_id = None;

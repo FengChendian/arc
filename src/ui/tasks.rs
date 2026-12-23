@@ -1,5 +1,5 @@
 use super::{MainApp, panel};
-use crate::sync::{Status, SyncCommand, SyncTask};
+use crate::sync::{self, Status, SyncCommand, SyncTask};
 use gpui_kit::{
     assets::IconName,
     component::{
@@ -12,15 +12,75 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
+use std::time::{Duration, Instant};
 
 impl EventEmitter<SyncCommand> for MainApp {}
+
+impl MainApp {
+    pub(super) fn start_auto_sync(cx: &mut Context<Self>) {
+        cx.spawn(async move |app, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(sync::AUTO_SYNC_POLL_INTERVAL)
+                    .await;
+                if app.update(cx, |app, cx| app.sync_due(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn sync_due(&mut self, cx: &mut Context<Self>) {
+        if let Some(index) = self.workspace.next_auto_sync(Instant::now()) {
+            self.sync_entry(index, cx);
+        }
+    }
+
+    pub(super) fn sync_entry(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(job) = self.workspace.begin_sync(index) else {
+            cx.notify();
+            return;
+        };
+        let (report, mut rx) = sync::progress_channel();
+        let task = cx
+            .background_executor()
+            .spawn(async move { job.run(report) });
+        cx.spawn(async move |app, cx| {
+            while rx.changed().await.is_ok() {
+                // Coalesce fast scans without losing the current path of a slow transfer.
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                if rx.has_changed().is_err() {
+                    break;
+                }
+                let progress = rx.borrow_and_update().clone();
+                _ = app.update(cx, |app, cx| {
+                    app.workspace.update_sync_progress(index, progress);
+                    cx.notify();
+                });
+            }
+            let result = task.await;
+            _ = app.update(cx, |app, cx| {
+                app.workspace.finish_sync(index, result);
+                app.sync_due(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}
 
 impl Status {
     pub(super) fn badge(self, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
         let (label, color) = match self {
+            Self::Pending => ("待同步", theme.muted_foreground),
             Self::Syncing => ("同步中", theme.blue),
             Self::Paused => ("已暂停", theme.muted_foreground),
+            Self::Failed => ("同步失败", theme.danger),
             Self::Done => ("已完成", theme.green),
         };
         let ink = if theme.is_dark() {
@@ -163,36 +223,36 @@ impl SyncTask {
 
     pub(super) fn actions(&self, cx: &Context<MainApp>) -> impl IntoElement {
         let done = self.status() == Status::Done;
-        let (label, icon) = if self.paused {
-            ("继续", IconName::Play)
-        } else {
-            ("暂停", IconName::Pause)
-        };
-        let paused = self.paused;
+        let paused = self.status() == Status::Paused;
         h_flex()
             .gap_2()
-            .when(!done, |row| {
+            .when(!done && !paused, |row| {
                 row.child(
                     Button::new("pause")
                         .outline()
-                        .icon(Icon::new(icon))
-                        .label(label)
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(if paused {
-                                SyncCommand::Start
-                            } else {
-                                SyncCommand::Pause
-                            });
-                        })),
+                        .icon(Icon::new(IconName::Pause))
+                        .label("暂停")
+                        .disabled(!self.accepts(&SyncCommand::Pause))
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(SyncCommand::Pause))),
                 )
             })
             .child(
                 Button::new("sync-now")
                     .primary()
-                    .icon(Icon::new(IconName::RefreshCw))
-                    .label(if done { "重新同步" } else { "立即同步" })
+                    .icon(Icon::new(if paused {
+                        IconName::Play
+                    } else {
+                        IconName::RefreshCw
+                    }))
+                    .label(if done {
+                        "重新同步"
+                    } else if paused {
+                        "继续"
+                    } else {
+                        "立即同步"
+                    })
                     .tooltip("演示同步进度，不会修改文件")
-                    .disabled(!self.can_start)
+                    .disabled(!self.accepts(&SyncCommand::Start))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SyncCommand::Start))),
             )
     }
@@ -201,9 +261,16 @@ impl SyncTask {
 #[cfg(feature = "demo")]
 pub fn subscribe(cx: &mut Context<MainApp>) {
     use crate::demo::{STEP_MS, update};
-    use std::time::Duration;
     let mut timer: Option<Task<()>> = None;
     cx.subscribe_self(move |app, command: &SyncCommand, cx| {
+        if !app
+            .workspace
+            .task
+            .as_ref()
+            .is_some_and(|task| task.accepts(command))
+        {
+            return;
+        }
         // Dropping the old task stops its timer on pause or restart.
         drop(timer.take());
         if update(&mut app.workspace, Some(command)) {

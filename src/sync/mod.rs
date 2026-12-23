@@ -1,13 +1,20 @@
+mod job;
 mod local;
 mod model;
+mod scheduler;
 mod snapshot;
 #[cfg(test)]
 mod tests;
 mod transfer;
 
-pub use model::{Origin, Status, SyncCommand, SyncFile, SyncTask};
+pub use job::{SyncProgress, progress_channel};
+pub use model::{Origin, Status, SyncCommand, SyncFile, SyncSchedule, SyncTask};
+pub use scheduler::AUTO_SYNC_POLL_INTERVAL;
 
-use crate::cloud::{self, Storage};
+use crate::{
+    cloud::{self, Storage},
+    workspace::Workspace,
+};
 use futures_lite::StreamExt;
 use local::{hash, local_files, modified, valid_component};
 use model::Version;
@@ -17,6 +24,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    time::Instant,
 };
 use transfer::{download, read_object, upload};
 use uuid::Uuid;
@@ -26,6 +34,7 @@ const LOCAL: &str = "无法访问本地目录，请检查路径和读写权限";
 const RECYCLE: &str = "无法将本地文件移入系统回收站，已停止同步";
 const UNSAFE: &str = "文件路径无效、含链接或存在同名冲突，请检查目录";
 const CONFLICT: &str = "两端文件均有更改，已停止同步以避免覆盖";
+const NETWORK: &str = "云端请求失败，请检查网络、服务地址和区域";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Binding {
@@ -33,12 +42,20 @@ pub struct Binding {
     pub prefix: String,
     pub local: PathBuf,
     pub initial: Option<Origin>,
+    #[serde(flatten)]
+    pub schedule: SyncSchedule,
+    #[serde(skip)]
+    pub settings_error: Option<&'static str>,
     #[serde(skip)]
     versions: BTreeMap<String, Version>,
     #[serde(default, rename = "versions", skip_serializing_if = "Option::is_none")]
     legacy: Option<BTreeMap<String, Version>>,
     #[serde(skip)]
-    pub running: bool,
+    pub progress: Option<SyncProgress>,
+    #[serde(skip)]
+    last_attempt: Option<Instant>,
+    #[serde(skip)]
+    retryable: bool,
     #[serde(skip)]
     pub error: Option<String>,
 }
@@ -48,7 +65,7 @@ fn remote(error: opendal::Error) -> &'static str {
         ErrorKind::PermissionDenied => "云端访问被拒绝，请检查凭据及 Bucket 读写权限",
         ErrorKind::NotFound => "找不到 Bucket 或云端文件，请刷新后重试",
         ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists => CONFLICT,
-        _ => "云端请求失败，请检查网络、服务地址和区域",
+        _ => NETWORK,
     }
 }
 
@@ -76,6 +93,37 @@ pub fn directories(storage: &Storage) -> Result<Vec<String>> {
         }
         Ok(names.into_iter().collect())
     })
+}
+
+impl Workspace {
+    pub fn validate_storage_change(
+        &self,
+        old: &Storage,
+        replacement: Option<&Storage>,
+    ) -> Result<()> {
+        if self.bindings().any(|(_, b)| Some(b.storage_id) == old.id())
+            && replacement.is_none_or(|s| {
+                s.bucket != old.bucket || s.endpoint != old.endpoint || s.region != old.region
+            })
+        {
+            return Err("该存储已关联项目或库，不能移除或更改服务地址、区域和 Bucket");
+        }
+        Ok(())
+    }
+
+    pub fn validate_directory(&self, storage: &Storage, directory: &str) -> Result<()> {
+        for (_, binding) in self.bindings() {
+            if binding.prefix.strip_suffix('/') == Some(directory)
+                && self.profile(binding.storage_id).is_some_and(|s| {
+                    s.endpoint.trim_end_matches('/') == storage.endpoint.trim_end_matches('/')
+                        && s.bucket == storage.bucket
+                })
+            {
+                return Err("该云端目录已关联其他项目或库");
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Binding {
@@ -146,14 +194,23 @@ impl Binding {
             prefix,
             local,
             initial: Some(origin),
+            schedule: SyncSchedule::NEW,
+            settings_error: None,
             versions: BTreeMap::new(),
             legacy: None,
-            running: false,
+            progress: None,
+            last_attempt: None,
+            retryable: false,
             error: None,
         })
     }
 
-    pub fn files(&self) -> Vec<SyncFile> {
+    pub fn with_schedule(mut self, schedule: SyncSchedule) -> Self {
+        self.schedule = schedule;
+        self
+    }
+
+    fn files(&self) -> Vec<SyncFile> {
         self.versions
             .iter()
             .map(|(path, version)| SyncFile {
@@ -164,25 +221,18 @@ impl Binding {
             .collect()
     }
 
-    pub fn sync(&mut self, storage: &Storage) {
-        self.sync_with_recycle(storage, |path| trash::delete(path).map_err(|_| RECYCLE));
-    }
-
-    fn sync_with_recycle(&mut self, storage: &Storage, recycle: impl Fn(&Path) -> Result<()>) {
-        let mut current = None;
-        let result = self.load_snapshot().and_then(|_| {
-            let result = run(storage, async |op| {
-                self.transfer(&op, &mut current, &recycle).await
-            });
-            // Keep completed work even when a later file conflicts.
-            self.save_snapshot()?;
-            result
-        });
-        self.running = false;
-        self.error = result.err().map(|error| match current {
-            Some(key) => format!("{error} · {key}"),
-            None => error.to_owned(),
-        });
+    pub fn status(&self) -> Status {
+        if self.progress.is_some() {
+            Status::Syncing
+        } else if self.error.is_some() {
+            Status::Failed
+        } else if self.initial.is_some() && self.schedule.enabled {
+            Status::Pending
+        } else if self.initial.is_some() {
+            Status::Paused
+        } else {
+            Status::Done
+        }
     }
 
     async fn transfer(
@@ -190,6 +240,8 @@ impl Binding {
         op: &Operator,
         current: &mut Option<String>,
         recycle: &impl Fn(&Path) -> Result<()>,
+        report: &mut impl FnMut(usize, usize, &str),
+        changed: &mut bool,
     ) -> Result<()> {
         if self.local.canonicalize().map_err(|_| LOCAL)? != self.local
             || !self.prefix.strip_suffix('/').is_some_and(valid_component)
@@ -237,10 +289,13 @@ impl Binding {
         }
         // Finish copies before propagating deletions (including renames).
         let mut deletions = Vec::new();
+        let total = keys.len();
+        let mut processed = 0;
+        let previous_count = self.versions.len();
         self.versions
             .retain(|key, _| local.contains(key) || objects.contains_key(key));
+        *changed = previous_count != self.versions.len();
         for key in keys {
-            *current = Some(key.clone());
             let path = self.local.join(key);
             let object = format!("{}{key}", self.prefix);
             let previous = self.versions.get_mut(key);
@@ -249,6 +304,9 @@ impl Binding {
                 deletions.push(key);
                 continue;
             }
+            *current = Some(key.clone());
+            report(processed, total, key);
+            processed += 1;
             let version = match cloud {
                 None => upload(op, &object, &path, None).await?,
                 Some((etag, size)) if !local.contains(key) => {
@@ -270,6 +328,7 @@ impl Binding {
                     match (local_changed, cloud_changed) {
                         (false, false) => {
                             if let Some(v) = previous {
+                                *changed |= v.modified != modified;
                                 v.modified = modified;
                             }
                             continue;
@@ -298,9 +357,12 @@ impl Binding {
                 }
             };
             self.versions.insert(key.clone(), version);
+            *changed = true;
         }
         for key in deletions {
             *current = Some(key.clone());
+            report(processed, total, key);
+            processed += 1;
             let path = self.local.join(key);
             let previous = &self.versions[key];
             if let Some((etag, size)) = objects.get(key) {
@@ -322,7 +384,9 @@ impl Binding {
                 recycle(&path)?;
             }
             self.versions.remove(key);
+            *changed = true;
         }
+        *changed |= self.initial.is_some();
         self.initial = None;
         Ok(())
     }

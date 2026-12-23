@@ -5,7 +5,7 @@ mod home;
 mod navigator;
 mod route;
 mod storage;
-mod sync;
+mod sync_panel;
 mod tasks;
 mod toolbar;
 
@@ -34,12 +34,14 @@ pub struct MainApp {
     route: Route,
     collapsed: bool,
     search: Entity<InputState>,
+    interval_editor: Option<(usize, Entity<InputState>)>,
     filter: FileFilter,
 }
 
 impl MainApp {
     pub fn new(mut workspace: Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::check_storage_on_startup(&mut workspace, cx);
+        Self::start_auto_sync(cx);
         #[cfg(feature = "demo")]
         tasks::subscribe(cx);
         let route = Route::Home(Kind::Project);
@@ -60,6 +62,7 @@ impl MainApp {
             route,
             collapsed: false,
             search,
+            interval_editor: None,
             filter: FileFilter::All,
         }
     }
@@ -70,6 +73,7 @@ impl MainApp {
         }
 
         self.route = route;
+        self.interval_editor = None;
         self.home_scroll.set_offset(Point::default());
         self.filter = FileFilter::All;
         self.search.update(cx, |state, cx| {
@@ -126,7 +130,7 @@ impl MainApp {
                 } else if entry
                     .binding
                     .as_ref()
-                    .is_some_and(|b| b.running || b.error.is_some() || b.initial.is_some())
+                    .is_some_and(|b| b.status() != crate::sync::Status::Done)
                 {
                     body
                 } else {
@@ -138,11 +142,21 @@ impl MainApp {
                 }
             }
             Route::Tasks => {
+                let mut bindings = self.workspace.bindings().collect::<Vec<_>>();
+                bindings.sort_by_key(|(_, b)| (b.progress.is_none(), b.error.is_none()));
+                let has_bindings = !bindings.is_empty();
+                let body = body.when(has_bindings, |body| {
+                    let hint = "自动同步会在 Arc 运行时双向同步新增、修改和删除。遇到冲突时会停止，请处理后重试。";
+                    body.child(div().text_xs().text_color(cx.theme().muted_foreground).child(hint))
+                        .children(bindings.into_iter().map(|(index, binding)| self.sync_panel(index, binding, cx)))
+                });
                 let body = body.when_some(self.workspace.task.as_ref(), |body, task| {
                     body.child(task.progress(&self.workspace.entries[task.project].name, cx))
                 });
                 if self.workspace.task.is_some() || self.has_matching_files("") {
                     body.child(self.file_list(&query, cx))
+                } else if has_bindings {
+                    body
                 } else {
                     body.child(empty_state(IconName::RefreshCw, "暂无同步任务", cx))
                 }

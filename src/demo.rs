@@ -30,7 +30,7 @@ pub fn populate(workspace: &mut Workspace) {
         path: path.into(),
         size,
         status: if path == ACTIVE_FILE {
-            Status::Syncing
+            Status::Pending
         } else {
             Status::Done
         },
@@ -54,8 +54,7 @@ pub fn populate(workspace: &mut Workspace) {
         project,
         synced: INITIAL,
         total: TOTAL,
-        paused: false,
-        can_start: true,
+        state: Status::Pending,
         total_bytes: 3_400_000_000,
         bytes_per_second: 4_200_000,
         peak_bytes_per_second: 6_800_000,
@@ -73,17 +72,17 @@ pub fn update(workspace: &mut Workspace, command: Option<&SyncCommand>) -> bool 
         return false;
     };
     match command {
-        Some(SyncCommand::Pause) => task.paused = true,
+        Some(command) if !task.accepts(command) => return task.running(),
+        Some(SyncCommand::Pause) => task.state = Status::Paused,
         Some(SyncCommand::Start) => {
             if task.status() == Status::Done {
                 task.synced = INITIAL;
             }
-            task.paused = false;
+            task.state = Status::Syncing;
         }
         None if task.running() => task.synced += 1,
         None => return false,
     }
-    task.can_start = !task.running();
     task.remaining_seconds = Some(seconds_left(task.synced));
     if let Some(file) = workspace.entries[task.project]
         .files
@@ -111,6 +110,11 @@ mod tests {
                 .unwrap()
                 .status
         };
+        assert_eq!(status(&workspace), Status::Pending);
+        assert!(!update(&mut workspace, Some(&SyncCommand::Pause)));
+        assert!(!update(&mut workspace, None));
+        assert_eq!(status(&workspace), Status::Pending);
+        assert!(update(&mut workspace, Some(&SyncCommand::Start)));
         assert!(!update(&mut workspace, Some(&SyncCommand::Pause)));
         assert!(!update(&mut workspace, None));
         assert_eq!(status(&workspace), Status::Paused);
@@ -119,6 +123,8 @@ mod tests {
         for _ in INITIAL..TOTAL {
             update(&mut workspace, None);
         }
+        assert_eq!(status(&workspace), Status::Done);
+        assert!(!update(&mut workspace, Some(&SyncCommand::Pause)));
         assert_eq!(status(&workspace), Status::Done);
         assert!(update(&mut workspace, Some(&SyncCommand::Start)));
         assert_eq!(status(&workspace), Status::Syncing);

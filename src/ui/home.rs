@@ -24,10 +24,7 @@ impl MainApp {
             }
             text
         };
-        let completed = entry
-            .binding
-            .as_ref()
-            .is_none_or(|b| !b.running && b.initial.is_none() && b.error.is_none())
+        let completed = entry.binding.is_none()
             && count > 0
             && task.is_none()
             && entry.files.iter().all(|file| file.status == Status::Done);
@@ -76,13 +73,7 @@ impl MainApp {
             )
             .when_some(task, |button, task| button.child(task.preview(cx)))
             .when_some(entry.binding.as_ref(), |button, binding| {
-                if binding.running {
-                    button.child(Status::Syncing.badge(cx))
-                } else if binding.error.is_some() || binding.initial.is_some() {
-                    button.child(Status::Paused.badge(cx))
-                } else {
-                    button
-                }
+                button.child(binding.status().badge(cx))
             })
             .when(completed, |button| button.child(Status::Done.badge(cx)))
             .child(

@@ -1,7 +1,7 @@
 use super::{MainApp, Route};
 use crate::{
     cloud::Storage,
-    sync::{self, Binding, Origin},
+    sync::{self, Binding, Origin, SyncSchedule},
     workspace::Kind,
 };
 use gpui_kit::{
@@ -13,6 +13,7 @@ use gpui_kit::{
         h_flex,
         input::{Input, InputEvent, InputState},
         menu::{DropdownMenu, PopupMenuItem},
+        switch::Switch,
         v_flex,
     },
     prelude::FluentBuilder,
@@ -24,6 +25,8 @@ struct CreateForm {
     owner: WeakEntity<MainApp>,
     kind: Kind,
     origin: Origin,
+    auto_sync: bool,
+    interval: Entity<InputState>,
     profiles: Vec<Storage>,
     selected: usize,
     folders: Vec<String>,
@@ -62,6 +65,7 @@ impl CreateForm {
             kind,
             profiles,
             origin: Origin::Cloud,
+            auto_sync: SyncSchedule::NEW.enabled,
             selected: 0,
             folders: vec![],
             folder: None,
@@ -77,7 +81,11 @@ impl CreateForm {
             description: input("选填"),
             local: input("选择或输入本地文件夹路径"),
             prefix: input("留空时使用上方名称"),
+            interval: input("1–1440"),
         };
+        form.interval.update(cx, |state, cx| {
+            state.set_value(SyncSchedule::NEW.interval_minutes.to_string(), window, cx)
+        });
         form.load_folders(cx);
         form
     }
@@ -175,6 +183,7 @@ impl CreateForm {
         let app = self.owner.upgrade().ok_or("工作区已关闭")?;
         let workspace = &app.read(cx).workspace;
         workspace.validate_name(self.kind, &name)?;
+        let schedule = SyncSchedule::from_input(self.auto_sync, &self.interval.read(cx).value())?;
         let directory = match origin {
             Origin::Cloud => self.folder.clone().ok_or("请选择已有云端目录")?,
             Origin::Local => {
@@ -194,6 +203,7 @@ impl CreateForm {
         window.refresh();
         let task = cx.background_executor().spawn(async move {
             Binding::prepare(&profile, origin, &directory, &local, &reserved)
+                .map(|binding| binding.with_schedule(schedule))
         });
         cx.spawn_in(window, async move |form, cx| {
             let result = task.await;
@@ -337,6 +347,14 @@ impl Render for CreateForm {
         } else {
             "本地源目录"
         };
+        let first_sync = if cloud {
+            "首次仅拉取所选目录。"
+        } else {
+            "首次上传源目录内所有文件（含隐藏文件，排除 .arcsync）。"
+        };
+        let hint = format!(
+            "{first_sync}后续同步时，本地删除会删除云端副本，云端删除会将本地文件移入回收站。"
+        );
         v_flex()
             .gap_3()
             .child(
@@ -433,14 +451,35 @@ impl Render for CreateForm {
                 ),
             )
             .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Switch::new("new-auto-sync")
+                            .label("自动同步")
+                            .checked(self.auto_sync)
+                            .disabled(busy)
+                            .on_change(cx.listener(|form, enabled: &bool, _, cx| {
+                                form.auto_sync = *enabled;
+                                form.error = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child("检查间隔")
+                    .child(
+                        Input::new(&self.interval)
+                            .id("new-sync-interval")
+                            .aria_label("自动同步间隔（分钟）")
+                            .w_20()
+                            .disabled(busy || !self.auto_sync),
+                    )
+                    .child("分钟"),
+            )
+            .child(
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(if cloud {
-                        "仅拉取所选目录的文件。修改后可在详情页手动同步。"
-                    } else {
-                        "将在此 Bucket 下创建独立目录，上传源目录内所有文件（含隐藏文件）。"
-                    }),
+                    .child(hint),
             )
             .when_some(self.error.or(self.listing_error), |body, error| {
                 body.child(

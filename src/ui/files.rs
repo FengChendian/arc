@@ -54,8 +54,10 @@ impl SyncFile {
         let path = SharedString::from(self.path.clone());
         let (icon, size, updated) = self.details(demo);
         let time = match self.status {
+            Status::Pending => "等待开始",
             Status::Syncing => "正在同步",
             Status::Paused => "已暂停",
+            Status::Failed => "同步失败",
             Status::Done => updated,
         };
         h_flex()
@@ -234,7 +236,12 @@ mod tests {
 
     #[test]
     fn paused_files_remain_pending() {
-        for status in [Status::Syncing, Status::Paused, Status::Done] {
+        for status in [
+            Status::Pending,
+            Status::Syncing,
+            Status::Paused,
+            Status::Done,
+        ] {
             assert!(FileFilter::All.includes(status));
             assert_eq!(FileFilter::Pending.includes(status), status != Status::Done);
             assert_eq!(FileFilter::Done.includes(status), status == Status::Done);

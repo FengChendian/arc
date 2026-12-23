@@ -76,10 +76,16 @@ impl Workspace {
         Ok(())
     }
 
-    pub fn reserved_paths(&self) -> Vec<PathBuf> {
+    pub fn bindings(&self) -> impl Iterator<Item = (usize, &Binding)> {
         self.entries
             .iter()
-            .filter_map(|entry| entry.binding.as_ref().map(|b| b.local.clone()))
+            .enumerate()
+            .filter_map(|(i, entry)| entry.binding.as_ref().map(|binding| (i, binding)))
+    }
+
+    pub fn reserved_paths(&self) -> Vec<PathBuf> {
+        self.bindings()
+            .map(|(_, binding)| binding.local.clone())
             .chain(
                 self.path
                     .as_ref()
@@ -90,24 +96,6 @@ impl Workspace {
 
     pub fn profile(&self, id: uuid::Uuid) -> Option<&Storage> {
         self.storage.iter().find(|s| s.id() == Some(id) && !s.demo)
-    }
-
-    pub fn validate_directory(
-        &self,
-        storage: &Storage,
-        directory: &str,
-    ) -> Result<(), &'static str> {
-        for binding in self.entries.iter().filter_map(|e| e.binding.as_ref()) {
-            if binding.prefix.strip_suffix('/') == Some(directory)
-                && self.profile(binding.storage_id).is_some_and(|s| {
-                    s.endpoint.trim_end_matches('/') == storage.endpoint.trim_end_matches('/')
-                        && s.bucket == storage.bucket
-                })
-            {
-                return Err("该云端目录已关联其他项目或库");
-            }
-        }
-        Ok(())
     }
 
     #[cfg(test)]

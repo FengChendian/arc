@@ -104,10 +104,12 @@ impl MainApp {
         };
         let tasks = item(Route::Tasks, IconName::RefreshCw);
         let tasks = tasks.when(
-            self.workspace
-                .task
-                .as_ref()
-                .is_some_and(|task| task.running()),
+            self.workspace.syncing()
+                || self
+                    .workspace
+                    .task
+                    .as_ref()
+                    .is_some_and(|task| task.running()),
             |item| {
                 item.suffix(move |_, cx| {
                     suffix_column().child(div().size_2().rounded_full().bg(cx.theme().blue))
