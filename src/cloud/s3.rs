@@ -13,7 +13,7 @@ fn virtual_host(endpoint: &str) -> bool {
     })
 }
 
-pub(super) fn operator(storage: &Storage) -> opendal::Result<Operator> {
+pub fn operator(storage: &Storage) -> opendal::Result<Operator> {
     let mut builder = S3::default()
         .endpoint(&storage.endpoint)
         .bucket(&storage.bucket)

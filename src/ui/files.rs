@@ -1,7 +1,7 @@
+use super::{MainApp, Route, panel};
 use crate::{
-    MainApp, panel,
-    tasks::Status,
-    workspace::{Kind, Route},
+    sync::{Status, SyncFile},
+    workspace::Kind,
 };
 use gpui_kit::{
     assets::IconName,
@@ -16,33 +16,55 @@ use gpui_kit::{
     *,
 };
 
-pub struct SyncFile {
-    pub path: SharedString,
-    pub icon: IconName,
-    pub size: SharedString,
-    pub status: Status,
-    pub updated: SharedString,
+fn file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else {
+        format!("{} KB", bytes.div_ceil(1024))
+    }
 }
 
 impl SyncFile {
+    fn details(&self, _demo: bool) -> (IconName, String, &'static str) {
+        #[cfg(feature = "demo")]
+        if _demo {
+            use crate::demo::{FIGURE, MAIN_FILE, REFERENCES};
+            let (icon, updated) = match self.path.as_str() {
+                MAIN_FILE => (IconName::FileCode, "刚刚"),
+                FIGURE => (IconName::FileImage, "2 分钟前"),
+                REFERENCES => (IconName::BookOpen, "5 分钟前"),
+                _ => (IconName::FileText, "刚刚"),
+            };
+            let size = if self.size.is_multiple_of(1024) {
+                file_size(self.size)
+            } else {
+                format!("{:.1} KB", self.size as f64 / 1024.)
+            };
+            return (icon, size, updated);
+        }
+        (IconName::FileText, file_size(self.size), "已同步")
+    }
+
     fn matches_query(&self, query: &str) -> bool {
         query.is_empty() || self.path.to_lowercase().contains(query)
     }
 
-    fn row(&self, entry_index: usize, first: bool, cx: &App) -> impl IntoElement {
+    fn row(&self, entry_index: usize, demo: bool, first: bool, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
+        let path = SharedString::from(self.path.clone());
+        let (icon, size, updated) = self.details(demo);
         let time = match self.status {
-            Status::Syncing => "正在同步".into(),
-            Status::Paused => "已暂停".into(),
-            Status::Done => self.updated.clone(),
+            Status::Syncing => "正在同步",
+            Status::Paused => "已暂停",
+            Status::Done => updated,
         };
         h_flex()
             .px_4()
             .gap_2()
-            .id((self.path.clone(), entry_index))
+            .id((path.clone(), entry_index))
             .test_support()
             .role(Role::Row)
-            .aria_label(self.path.clone())
+            .aria_label(path.clone())
             .h(px(47.))
             .when(!first, |row| row.border_t_1())
             .border_color(theme.border)
@@ -52,12 +74,8 @@ impl SyncFile {
                     .flex_1()
                     .min_w_0()
                     .gap_2()
-                    .child(
-                        Icon::new(self.icon)
-                            .size_4()
-                            .text_color(theme.muted_foreground),
-                    )
-                    .child(div().truncate().child(self.path.clone())),
+                    .child(Icon::new(icon).size_4().text_color(theme.muted_foreground))
+                    .child(div().truncate().child(path)),
             )
             .child(h_flex().w_24().child(self.status.badge(cx)))
             .child(
@@ -65,7 +83,7 @@ impl SyncFile {
                     .w_20()
                     .text_right()
                     .text_color(theme.muted_foreground)
-                    .child(self.size.clone()),
+                    .child(size),
             )
             .child(
                 div()
@@ -195,19 +213,24 @@ impl MainApp {
                             .child(message),
                     )
                 })
-                .children(
-                    files
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (index, file))| file.row(index, i == 0, cx)),
-                ),
+                .children(files.into_iter().enumerate().map(|(i, (index, file))| {
+                    file.row(index, self.workspace.is_demo_entry(index), i == 0, cx)
+                })),
         )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FileFilter, IconName, Status, SyncFile};
+    use super::{FileFilter, Status, SyncFile, file_size};
+
+    #[test]
+    fn file_sizes_round_up_to_whole_kilobytes() {
+        assert_eq!(file_size(0), "0 B");
+        assert_eq!(file_size(1023), "1023 B");
+        assert_eq!(file_size(1024), "1 KB");
+        assert_eq!(file_size(1025), "2 KB");
+    }
 
     #[test]
     fn paused_files_remain_pending() {
@@ -222,10 +245,8 @@ mod tests {
     fn matches_lowercase_query_against_path() {
         let file = SyncFile {
             path: "notes/Plan.md".into(),
-            icon: IconName::FileText,
-            size: "1 KB".into(),
+            size: 1024,
             status: Status::Paused,
-            updated: "".into(),
         };
         assert!(file.matches_query("plan"));
         assert!(file.matches_query(""));

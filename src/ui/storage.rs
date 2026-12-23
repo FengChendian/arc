@@ -1,5 +1,5 @@
-use super::{ConnectionStatus, Storage, s3};
-use crate::MainApp;
+use super::MainApp;
+use crate::cloud::{self, ConnectionStatus, Storage};
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Sizable, WindowExt,
@@ -13,6 +13,27 @@ use gpui_kit::{
     *,
 };
 use std::cell::Cell;
+
+impl ConnectionStatus {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Disconnected => "未连接",
+            Self::Connecting => "连接中",
+            Self::Connected => "已连接",
+            Self::Failed(_) => "连接失败",
+        }
+    }
+
+    pub(super) fn color(&self, cx: &App) -> Hsla {
+        let theme = cx.theme();
+        match self {
+            Self::Disconnected => theme.muted_foreground.opacity(0.5),
+            Self::Connecting => theme.blue,
+            Self::Connected => theme.green,
+            Self::Failed(_) => theme.danger,
+        }
+    }
+}
 
 struct StorageForm {
     owner: WeakEntity<MainApp>,
@@ -146,7 +167,7 @@ impl StorageForm {
         };
         publish(&draft, &self.status, cx);
         let probe = cx.background_executor().spawn(async move {
-            draft.status = s3::probe(&draft);
+            draft.status = cloud::probe(&draft);
             draft
         });
         cx.spawn(async move |form, cx| {

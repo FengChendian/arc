@@ -1,5 +1,4 @@
 use super::{credentials, s3};
-use gpui_kit::{App, Hsla, component::ActiveTheme};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -9,27 +8,6 @@ pub enum ConnectionStatus {
     Connecting,
     Connected,
     Failed(String),
-}
-
-impl ConnectionStatus {
-    pub(super) fn label(&self) -> &'static str {
-        match self {
-            Self::Disconnected => "未连接",
-            Self::Connecting => "连接中",
-            Self::Connected => "已连接",
-            Self::Failed(_) => "连接失败",
-        }
-    }
-
-    pub fn color(&self, cx: &App) -> Hsla {
-        let theme = cx.theme();
-        match self {
-            Self::Disconnected => theme.muted_foreground.opacity(0.5),
-            Self::Connecting => theme.blue,
-            Self::Connected => theme.green,
-            Self::Failed(_) => theme.danger,
-        }
-    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -58,7 +36,7 @@ impl Storage {
         self.profile_id.or(self.credential_id)
     }
 
-    pub(super) fn authorized(&self) -> Result<Self, &'static str> {
+    pub fn authorized(&self) -> Result<Self, &'static str> {
         if self.demo {
             return Err("演示配置不能用于实际同步");
         }
@@ -69,14 +47,14 @@ impl Storage {
         Ok(profile)
     }
 
-    pub(super) fn restore_and_probe(&mut self) {
+    pub fn restore_and_probe(&mut self) {
         self.status = match credentials::restore(self) {
             Ok(()) => s3::probe(self),
             Err(message) => ConnectionStatus::Failed(message.into()),
         };
     }
 
-    pub(super) fn same_connection(&self, other: &Self) -> bool {
+    pub fn same_connection(&self, other: &Self) -> bool {
         self.endpoint == other.endpoint
             && self.bucket == other.bucket
             && self.region == other.region
@@ -84,9 +62,7 @@ impl Storage {
             && self.access_key_secret == other.access_key_secret
     }
 
-    pub(super) fn parse(
-        [name, endpoint, bucket, region]: [String; 4],
-    ) -> Result<Self, &'static str> {
+    pub fn parse([name, endpoint, bucket, region]: [String; 4]) -> Result<Self, &'static str> {
         if name.is_empty() {
             return Err("请输入显示名称");
         }

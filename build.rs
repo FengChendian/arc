@@ -33,7 +33,8 @@ fn icon_resources(ico: &[u8]) -> Vec<u8> {
     let mut res = Vec::new();
     resource(&mut res, 0, 0, &[]); // Required null record.
     let mut group = ico[..6].to_vec();
-    for (id, entry) in (1..=count).zip(ico[6..end].chunks_exact(16)) {
+    let (entries, _) = ico[6..end].as_chunks::<16>();
+    for (id, entry) in (1..=count).zip(entries) {
         let size = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
         let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
         assert!(

@@ -1,7 +1,8 @@
+use super::{MainApp, Route};
 use crate::{
-    MainApp,
-    cloud::{self, Binding, Origin, Storage},
-    workspace::{Kind, Route},
+    cloud::Storage,
+    sync::{self, Binding, Origin},
+    workspace::Kind,
 };
 use gpui_kit::{
     assets::IconName,
@@ -98,7 +99,7 @@ impl CreateForm {
         let listing_id = self.listing_id;
         let task = cx
             .background_executor()
-            .spawn(async move { cloud::directories(&profile) });
+            .spawn(async move { sync::directories(&profile) });
         cx.spawn(async move |form, cx| {
             let result = task.await;
             _ = form.update(cx, |form, cx| {

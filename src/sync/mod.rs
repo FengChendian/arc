@@ -1,49 +1,30 @@
-use super::{Storage, s3};
-use crate::{files::SyncFile, tasks::Status};
+mod local;
+mod model;
+#[cfg(test)]
+mod tests;
+mod transfer;
+
+pub use model::{Origin, Status, SyncCommand, SyncFile, SyncTask};
+
+use crate::cloud::{self, Storage};
 use futures_lite::StreamExt;
-use gpui_kit::assets::IconName;
+use local::{hash, local_files, modified, valid_component};
+use model::Version;
 use opendal::{ErrorKind, Operator};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{Read, Write},
     path::{Path, PathBuf},
-    time::SystemTime,
 };
+use transfer::{download, read_object, upload};
 use uuid::Uuid;
-
-#[cfg(test)]
-mod tests;
 
 type Result<T> = std::result::Result<T, &'static str>;
 const LOCAL: &str = "无法访问本地目录，请检查路径和读写权限";
 const RECYCLE: &str = "无法将本地文件移入系统回收站，已停止同步";
 const UNSAFE: &str = "文件路径无效、含链接或存在同名冲突，请检查目录";
 const CONFLICT: &str = "两端文件均有更改，已停止同步以避免覆盖";
-const CHUNK: usize = 8 * 1024 * 1024;
-
-#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub enum Origin {
-    Cloud,
-    Local,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Version {
-    digest: String,
-    etag: String,
-    size: u64,
-    #[serde(default)]
-    modified: Option<SystemTime>,
-}
-
-fn modified(meta: &fs::Metadata) -> Option<SystemTime> {
-    meta.modified()
-        .ok()
-        .filter(|time| *time >= SystemTime::UNIX_EPOCH)
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Binding {
@@ -73,7 +54,7 @@ fn run<T>(storage: &Storage, f: impl AsyncFnOnce(Operator) -> Result<T>) -> Resu
         .enable_all()
         .build()
         .map_err(|_| "无法启动网络服务")?
-        .block_on(async { f(s3::operator(&storage).map_err(remote)?).await })
+        .block_on(async { f(cloud::operator(&storage).map_err(remote)?).await })
 }
 
 // Each entry owns one top-level prefix. Never treat the whole bucket as a project.
@@ -91,67 +72,6 @@ pub fn directories(storage: &Storage) -> Result<Vec<String>> {
         }
         Ok(names.into_iter().collect())
     })
-}
-
-fn valid_component(name: &str) -> bool {
-    if name.is_empty()
-        || name.ends_with(['.', ' '])
-        || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
-        || name.chars().any(char::is_control)
-    {
-        return false;
-    }
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap()
-        .trim_end()
-        .to_ascii_uppercase();
-    !matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) && !["COM", "LPT"].iter().any(|base| {
-        stem.strip_prefix(base).is_some_and(|n| {
-            matches!(
-                n,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        })
-    })
-}
-
-fn is_link(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return true;
-        }
-    }
-    meta.is_symlink()
-}
-
-fn local_files(base: &Path) -> Result<BTreeSet<String>> {
-    let mut pending = vec![String::new()];
-    let mut files = BTreeSet::new();
-    while let Some(dir) = pending.pop() {
-        for item in fs::read_dir(base.join(&dir)).map_err(|_| LOCAL)? {
-            let item = item.map_err(|_| LOCAL)?;
-            let name = item.file_name().into_string().map_err(|_| UNSAFE)?;
-            let meta = fs::symlink_metadata(item.path()).map_err(|_| LOCAL)?;
-            if !valid_component(&name) || is_link(&meta) {
-                return Err(UNSAFE);
-            }
-            if meta.is_dir() {
-                pending.push(format!("{dir}{name}/"));
-            } else if meta.is_file() {
-                files.insert(format!("{dir}{name}"));
-            } else {
-                return Err(UNSAFE);
-            }
-        }
-    }
-    Ok(files)
 }
 
 impl Binding {
@@ -212,20 +132,13 @@ impl Binding {
         })
     }
 
-      pub fn files(&self) -> Vec<SyncFile> {
+    pub fn files(&self) -> Vec<SyncFile> {
         self.versions
             .iter()
             .map(|(path, version)| SyncFile {
-                path: path.clone().into(),
-                icon: IconName::FileText,
-                size: if version.size < 1024 {
-                    format!("{} B", version.size)
-                } else {
-                    format!("{} KB", version.size.div_ceil(1024))
-                }
-                .into(),
+                path: path.clone(),
+                size: version.size,
                 status: Status::Done,
-                updated: "已同步".into(),
             })
             .collect()
     }
@@ -387,115 +300,4 @@ impl Binding {
         self.initial = None;
         Ok(())
     }
-}
-
-fn hash(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path).map_err(|_| LOCAL)?;
-    let mut digest = Sha256::new();
-    let mut buf = [0; 65536];
-    loop {
-        let n = file.read(&mut buf).map_err(|_| LOCAL)?;
-        if n == 0 {
-            break;
-        }
-        digest.update(&buf[..n]);
-    }
-    Ok(hex::encode(digest.finalize()))
-}
-
-async fn download(
-    op: &Operator,
-    key: &str,
-    path: &Path,
-    old: Option<String>,
-    etag: &str,
-    size: u64,
-) -> Result<Version> {
-    let dir = path.parent().ok_or(UNSAFE)?;
-    fs::create_dir_all(dir).map_err(|_| LOCAL)?;
-    let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|_| LOCAL)?;
-    let digest = read_object(op, key, etag, size, &mut temp).await?;
-    // Windows may finalize the timestamp only when the writer closes.
-    let temp = temp.into_temp_path();
-    let modified = fs::metadata(&temp).ok().and_then(|m| modified(&m));
-    if let Some(old) = old {
-        if hash(path)? != old {
-            return Err(CONFLICT);
-        }
-        temp.persist(path).map_err(|_| LOCAL)?;
-    } else {
-        temp.persist_noclobber(path).map_err(|_| LOCAL)?;
-    }
-    Ok(Version {
-        digest,
-        etag: etag.to_owned(),
-        size,
-        modified,
-    })
-}
-
-async fn read_object(
-    op: &Operator,
-    key: &str,
-    etag: &str,
-    size: u64,
-    mut output: impl Write,
-) -> Result<String> {
-    let mut digest = Sha256::new();
-    let mut received = 0;
-    let reader = op.reader_with(key).if_match(etag).await.map_err(remote)?;
-    let mut stream = reader.into_stream(..).await.map_err(remote)?;
-    while let Some(chunk) = stream.next().await {
-        let data = chunk.map_err(remote)?.to_bytes();
-        output.write_all(&data).map_err(|_| LOCAL)?;
-        digest.update(&data);
-        received += data.len() as u64;
-    }
-    if size != received {
-        return Err("下载不完整，请重试");
-    }
-    Ok(hex::encode(digest.finalize()))
-}
-
-async fn upload(op: &Operator, key: &str, path: &Path, etag: Option<&str>) -> Result<Version> {
-    let mut file = fs::File::open(path).map_err(|_| LOCAL)?;
-    let modified = modified(&file.metadata().map_err(|_| LOCAL)?);
-    let writer = op.writer_with(key).chunk(CHUNK);
-    let mut writer = match etag {
-        Some(tag) => writer.if_match(tag),
-        None => writer.if_not_exists(true),
-    }
-    .await
-    .map_err(remote)?;
-    let mut digest = Sha256::new();
-    let mut size = 0;
-    let result = async {
-        loop {
-            let mut buf = vec![0; CHUNK];
-            let n = file.read(&mut buf).map_err(|_| LOCAL)?;
-            if n == 0 {
-                break;
-            }
-            buf.truncate(n);
-            size += n as u64;
-            digest.update(&buf);
-            writer.write(buf).await.map_err(remote)?;
-        }
-        writer.close().await.map_err(remote)
-    }
-    .await;
-    if result.is_err() {
-        let _ = writer.abort().await;
-    }
-    let meta = result?;
-    let etag = meta
-        .etag()
-        .ok_or("上传后未返回文件版本，请检查云端文件")?
-        .to_owned();
-    Ok(Version {
-        digest: hex::encode(digest.finalize()),
-        etag,
-        size,
-        modified,
-    })
 }

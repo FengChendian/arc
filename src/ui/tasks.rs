@@ -1,4 +1,5 @@
-use crate::{MainApp, panel};
+use super::{MainApp, panel};
+use crate::sync::{Status, SyncCommand, SyncTask};
 use gpui_kit::{
     assets::IconName,
     component::{
@@ -12,36 +13,10 @@ use gpui_kit::{
     *,
 };
 
-pub enum SyncCommand {
-    Pause,
-    Start,
-}
-
 impl EventEmitter<SyncCommand> for MainApp {}
 
-pub struct SyncTask {
-    pub project: usize,
-    pub synced: usize,
-    pub total: usize,
-    pub paused: bool,
-    pub can_start: bool,
-    pub total_size: SharedString,
-    pub speed: SharedString,
-    pub peak_speed: SharedString,
-    pub conflicts: usize,
-    pub remaining_seconds: Option<usize>,
-    pub action_hint: SharedString,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Status {
-    Syncing,
-    Paused,
-    Done,
-}
-
 impl Status {
-    pub fn badge(self, cx: &App) -> impl IntoElement {
+    pub(super) fn badge(self, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
         let (label, color) = match self {
             Self::Syncing => ("同步中", theme.blue),
@@ -72,32 +47,15 @@ impl Status {
 }
 
 impl SyncTask {
-    pub fn status(&self) -> Status {
-        if self.synced >= self.total {
-            Status::Done
-        } else if self.paused {
-            Status::Paused
-        } else {
-            Status::Syncing
-        }
+    fn total_size(&self) -> String {
+        format!("{:.1} GB", self.total_bytes as f64 / 1e9)
     }
 
-    pub fn running(&self) -> bool {
-        self.status() == Status::Syncing
+    pub(super) fn description(&self) -> String {
+        format!("{} 个文件  ·  {}", self.total, self.total_size())
     }
 
-    fn percent(&self) -> usize {
-        if self.total == 0 {
-            return 0;
-        }
-        ((self.synced.min(self.total) as u128 * 100) / self.total as u128) as usize
-    }
-
-    pub fn description(&self) -> String {
-        format!("{} 个文件  ·  {}", self.total, self.total_size)
-    }
-
-    pub fn preview(&self, cx: &App) -> impl IntoElement {
+    pub(super) fn preview(&self, cx: &App) -> impl IntoElement {
         h_flex()
             .gap_3()
             .child(
@@ -117,7 +75,7 @@ impl SyncTask {
             .child(self.status().badge(cx))
     }
 
-    pub fn summary(&self, cx: &App) -> impl IntoElement {
+    pub(super) fn summary(&self, cx: &App) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let metric = |label, value: String, hint: String| {
             panel(cx)
@@ -132,9 +90,9 @@ impl SyncTask {
                 .child(div().text_color(muted).child(hint))
         };
         let speed = if self.running() {
-            self.speed.as_ref()
+            format!("{:.1} MB/s", self.bytes_per_second as f64 / 1e6)
         } else {
-            "0 MB/s"
+            "0 MB/s".to_owned()
         };
         let conflict_hint = if self.conflicts == 0 {
             "无冲突项"
@@ -147,12 +105,12 @@ impl SyncTask {
             .child(metric(
                 "已同步文件",
                 format!("{} / {}", self.synced, self.total),
-                format!("总计 {}", self.total_size),
+                format!("总计 {}", self.total_size()),
             ))
             .child(metric(
                 "同步速率",
-                speed.into(),
-                format!("峰值 {}", self.peak_speed),
+                speed,
+                format!("峰值 {:.1} MB/s", self.peak_bytes_per_second as f64 / 1e6),
             ))
             .child(metric(
                 "文件冲突",
@@ -161,7 +119,7 @@ impl SyncTask {
             ))
     }
 
-    pub fn progress(&self, project_name: &str, cx: &App) -> impl IntoElement {
+    pub(super) fn progress(&self, project_name: &str, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
         let percent = self.percent();
         let details = match (self.status(), self.remaining_seconds) {
@@ -203,7 +161,7 @@ impl SyncTask {
             )
     }
 
-    pub fn actions(&self, cx: &Context<MainApp>) -> impl IntoElement {
+    pub(super) fn actions(&self, cx: &Context<MainApp>) -> impl IntoElement {
         let done = self.status() == Status::Done;
         let (label, icon) = if self.paused {
             ("继续", IconName::Play)
@@ -233,41 +191,39 @@ impl SyncTask {
                     .primary()
                     .icon(Icon::new(IconName::RefreshCw))
                     .label(if done { "重新同步" } else { "立即同步" })
-                    .tooltip(self.action_hint.clone())
+                    .tooltip("演示同步进度，不会修改文件")
                     .disabled(!self.can_start)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SyncCommand::Start))),
             )
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{Status, SyncTask};
-
-    #[test]
-    fn progress_handles_empty_paused_and_completed_tasks() {
-        let mut task = SyncTask {
-            project: 0,
-            total: 0,
-            synced: 0,
-            paused: false,
-            can_start: true,
-            total_size: "".into(),
-            speed: "".into(),
-            peak_speed: "".into(),
-            conflicts: 0,
-            remaining_seconds: None,
-            action_hint: "".into(),
-        };
-        assert_eq!(task.percent(), 0);
-        task.total = 3;
-        task.synced = 2;
-        assert_eq!(task.percent(), 66);
-        assert!(task.running());
-        task.paused = true;
-        assert_eq!(task.status(), Status::Paused);
-        task.synced = 3;
-        assert_eq!(task.status(), Status::Done);
-        assert_eq!(task.percent(), 100);
-    }
+#[cfg(feature = "demo")]
+pub fn subscribe(cx: &mut Context<MainApp>) {
+    use crate::demo::{STEP_MS, update};
+    use std::time::Duration;
+    let mut timer: Option<Task<()>> = None;
+    cx.subscribe_self(move |app, command: &SyncCommand, cx| {
+        // Dropping the old task stops its timer on pause or restart.
+        drop(timer.take());
+        if update(&mut app.workspace, Some(command)) {
+            timer = Some(cx.spawn(async move |app, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(STEP_MS as u64))
+                        .await;
+                    let running = app.update(cx, |app, cx| {
+                        let running = update(&mut app.workspace, None);
+                        cx.notify();
+                        running
+                    });
+                    if !matches!(running, Ok(true)) {
+                        break;
+                    }
+                }
+            }));
+        }
+        cx.notify();
+    })
+    .detach();
 }

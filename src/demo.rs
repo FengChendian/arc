@@ -1,17 +1,16 @@
 //! Sample workspace data and the local sync simulator.
 use crate::{
-    MainApp,
-    files::SyncFile,
-    tasks::{Status, SyncCommand, SyncTask},
+    sync::{Status, SyncCommand, SyncFile, SyncTask},
     workspace::{Entry, Kind, Workspace},
 };
-use gpui_kit::{Context, Task, assets::IconName};
-use std::time::Duration;
 
 const INITIAL: usize = 128;
 const TOTAL: usize = 196;
-const STEP_MS: usize = 260;
+pub const STEP_MS: usize = 260;
 const ACTIVE_FILE: &str = "chapters/introduction.tex";
+pub const MAIN_FILE: &str = "main.tex";
+pub const FIGURE: &str = "figures/architecture.svg";
+pub const REFERENCES: &str = "references.bib";
 
 pub fn populate(workspace: &mut Workspace) {
     workspace.storage.insert(
@@ -27,41 +26,28 @@ pub fn populate(workspace: &mut Workspace) {
         },
     );
     let project = workspace.entries.len();
-    let file = |path: &'static str, icon, size: &'static str, updated: &'static str| SyncFile {
+    let file = |path: &str, size| SyncFile {
         path: path.into(),
-        icon,
-        size: size.into(),
+        size,
         status: if path == ACTIVE_FILE {
             Status::Syncing
         } else {
             Status::Done
         },
-        updated: updated.into(),
     };
     workspace.entries.push(Entry {
         kind: Kind::Project,
         name: "Thesis".into(),
         binding: None,
         description: String::new(),
-        files: vec![
-            file("main.tex", IconName::FileCode, "42 KB", "刚刚"),
-            file(ACTIVE_FILE, IconName::FileText, "128 KB", "刚刚"),
-        ],
+        files: vec![file(MAIN_FILE, 42 * 1024), file(ACTIVE_FILE, 128 * 1024)],
     });
     workspace.entries.push(Entry {
         kind: Kind::Library,
         name: "论文资料库".into(),
         binding: None,
         description: String::new(),
-        files: vec![
-            file(
-                "figures/architecture.svg",
-                IconName::FileImage,
-                "8.4 KB",
-                "2 分钟前",
-            ),
-            file("references.bib", IconName::BookOpen, "36 KB", "5 分钟前"),
-        ],
+        files: vec![file(FIGURE, 8602), file(REFERENCES, 36 * 1024)],
     });
 
     workspace.task = Some(SyncTask {
@@ -70,12 +56,11 @@ pub fn populate(workspace: &mut Workspace) {
         total: TOTAL,
         paused: false,
         can_start: true,
-        total_size: "3.4 GB".into(),
-        speed: "4.2 MB/s".into(),
-        peak_speed: "6.8 MB/s".into(),
+        total_bytes: 3_400_000_000,
+        bytes_per_second: 4_200_000,
+        peak_bytes_per_second: 6_800_000,
         conflicts: 0,
         remaining_seconds: Some(seconds_left(INITIAL)),
-        action_hint: "演示同步进度，不会修改文件".into(),
     });
 }
 
@@ -83,7 +68,7 @@ fn seconds_left(synced: usize) -> usize {
     ((TOTAL - synced) * STEP_MS).div_ceil(1000)
 }
 
-fn update(workspace: &mut Workspace, command: Option<&SyncCommand>) -> bool {
+pub fn update(workspace: &mut Workspace, command: Option<&SyncCommand>) -> bool {
     let Some(task) = workspace.task.as_mut() else {
         return false;
     };
@@ -108,34 +93,6 @@ fn update(workspace: &mut Workspace, command: Option<&SyncCommand>) -> bool {
         file.status = task.status();
     }
     task.running()
-}
-
-// Only the simulator consumes these commands until a sync backend is connected.
-pub fn subscribe(cx: &mut Context<MainApp>) {
-    let mut timer: Option<Task<()>> = None;
-    cx.subscribe_self(move |app, command: &SyncCommand, cx| {
-        // Dropping the old task stops its timer on pause or restart.
-        drop(timer.take());
-        if update(&mut app.workspace, Some(command)) {
-            timer = Some(cx.spawn(async move |app, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(STEP_MS as u64))
-                        .await;
-                    let running = app.update(cx, |app, cx| {
-                        let running = update(&mut app.workspace, None);
-                        cx.notify();
-                        running
-                    });
-                    if !matches!(running, Ok(true)) {
-                        break;
-                    }
-                }
-            }));
-        }
-        cx.notify();
-    })
-    .detach();
 }
 
 #[cfg(test)]

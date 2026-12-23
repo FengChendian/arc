@@ -1,7 +1,5 @@
-use crate::{
-    MainApp,
-    workspace::{Kind, Route},
-};
+use super::{MainApp, Route};
+use crate::workspace::Kind;
 use gpui_kit::{
     assets::IconName,
     component::{
@@ -23,9 +21,13 @@ fn app_icon(dark: bool) -> Arc<Image> {
     }
 
     static DARK: LazyLock<Arc<Image>> =
-        LazyLock::new(|| load(ImageFormat::Ico, include_bytes!("../assets/icon.ico")));
-    static LIGHT: LazyLock<Arc<Image>> =
-        LazyLock::new(|| load(ImageFormat::Svg, include_bytes!("../assets/icon-light.svg")));
+        LazyLock::new(|| load(ImageFormat::Ico, include_bytes!("../../assets/icon.ico")));
+    static LIGHT: LazyLock<Arc<Image>> = LazyLock::new(|| {
+        load(
+            ImageFormat::Svg,
+            include_bytes!("../../assets/icon-light.svg"),
+        )
+    });
     Arc::clone(if dark { &DARK } else { &LIGHT })
 }
 

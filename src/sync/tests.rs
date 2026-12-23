@@ -1,11 +1,11 @@
 use super::*;
 use crate::workspace::{Kind, Workspace};
 use std::{
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 fn listing(body: &str) -> String {
@@ -110,6 +110,9 @@ fn select_prefix_pull_reopen_and_push_edits() {
     let mut reopened = Workspace::load(Some(path));
     let entry = reopened.entries.last_mut().unwrap();
     assert_eq!(entry.files.len(), 1);
+    assert_eq!(entry.files[0].path, "sub/file.txt");
+    assert_eq!(entry.files[0].size, 5);
+    assert_eq!(entry.files[0].status, Status::Done);
     let binding = entry.binding.as_mut().unwrap();
     assert_eq!(binding.storage_id, storage.id().unwrap());
     fs::write(file, "edited").unwrap();
