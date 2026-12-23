@@ -42,10 +42,17 @@ impl Workspace {
         crate::demo::populate(&mut workspace);
         workspace.local_start = workspace.entries.len();
         workspace.entries.extend(result.unwrap_or_default());
+        let mut migrated = false;
         for entry in &mut workspace.entries {
-            if let Some(binding) = &entry.binding {
+            if let Some(binding) = &mut entry.binding {
+                let legacy = binding.needs_migration();
+                binding.error = binding.load_snapshot().err().map(str::to_owned);
+                migrated |= legacy && binding.error.is_none();
                 entry.files = binding.files();
             }
+        }
+        if migrated && workspace.save().is_err() {
+            workspace.load_failed = true;
         }
         workspace
     }

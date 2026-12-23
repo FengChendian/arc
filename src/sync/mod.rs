@@ -1,5 +1,6 @@
 mod local;
 mod model;
+mod snapshot;
 #[cfg(test)]
 mod tests;
 mod transfer;
@@ -32,7 +33,10 @@ pub struct Binding {
     pub prefix: String,
     pub local: PathBuf,
     pub initial: Option<Origin>,
+    #[serde(skip)]
     versions: BTreeMap<String, Version>,
+    #[serde(default, rename = "versions", skip_serializing_if = "Option::is_none")]
+    legacy: Option<BTreeMap<String, Version>>,
     #[serde(skip)]
     pub running: bool,
     #[serde(skip)]
@@ -89,6 +93,14 @@ impl Binding {
             return Err("请选择本地目录");
         }
         let local = local.canonicalize().map_err(|_| LOCAL)?;
+        if local
+            .join(snapshot::DIR)
+            .join(snapshot::FILE)
+            .try_exists()
+            .map_err(|_| LOCAL)?
+        {
+            return Err("本地目录已有 .arcsync/versions.json，请检查已有同步记录");
+        }
         if reserved
             .iter()
             .any(|path| local.starts_with(path) || path.starts_with(&local))
@@ -96,13 +108,21 @@ impl Binding {
             return Err("本地目录与已有同步目录或工作区配置重叠");
         }
         match origin {
-            Origin::Cloud if fs::read_dir(&local).map_err(|_| LOCAL)?.next().is_some() => {
-                return Err("从云端拉取需要选择空的本地目录");
+            Origin::Cloud => {
+                for item in fs::read_dir(&local).map_err(|_| LOCAL)? {
+                    let item = item.map_err(|_| LOCAL)?;
+                    let meta = fs::symlink_metadata(item.path()).map_err(|_| LOCAL)?;
+                    if !snapshot::reserved(&item.file_name().to_string_lossy())
+                        || !meta.is_dir()
+                        || local::is_link(&meta)
+                    {
+                        return Err("从云端拉取需要选择空的本地目录");
+                    }
+                }
             }
             Origin::Local => {
                 local_files(&local)?;
             }
-            _ => {}
         }
         let storage_id = storage.id().ok_or("请先保存云端存储凭据")?;
         let prefix = format!("{directory}/");
@@ -127,6 +147,7 @@ impl Binding {
             local,
             initial: Some(origin),
             versions: BTreeMap::new(),
+            legacy: None,
             running: false,
             error: None,
         })
@@ -149,8 +170,13 @@ impl Binding {
 
     fn sync_with_recycle(&mut self, storage: &Storage, recycle: impl Fn(&Path) -> Result<()>) {
         let mut current = None;
-        let result = run(storage, async |op| {
-            self.transfer(&op, &mut current, &recycle).await
+        let result = self.load_snapshot().and_then(|_| {
+            let result = run(storage, async |op| {
+                self.transfer(&op, &mut current, &recycle).await
+            });
+            // Keep completed work even when a later file conflicts.
+            self.save_snapshot()?;
+            result
         });
         self.running = false;
         self.error = result.err().map(|error| match current {
@@ -180,7 +206,7 @@ impl Binding {
         while let Some(item) = listing.next().await {
             let item = item.map_err(remote)?;
             let key = item.path().strip_prefix(&self.prefix).ok_or(UNSAFE)?;
-            if item.metadata().is_dir() {
+            if item.metadata().is_dir() || snapshot::reserved(key) {
                 continue;
             }
             if !key.split('/').all(valid_component) {
