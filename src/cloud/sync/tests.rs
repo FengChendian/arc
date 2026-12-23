@@ -232,6 +232,12 @@ fn interrupted_pull_can_resume_and_conflicting_edits_are_preserved() {
     before_save.sync(&storage);
     assert_eq!(fs::read_to_string(&path).unwrap(), "two");
     fs::write(&path, "old").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+        .unwrap();
     before_save.sync(&storage);
     assert!(before_save.error.unwrap().contains(CONFLICT));
     assert_eq!(fs::read_to_string(&path).unwrap(), "old");
@@ -263,4 +269,138 @@ fn unsafe_or_unrelated_keys_never_reach_disk() {
         assert_eq!(rx.try_iter().count(), 2);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
+}
+
+#[test]
+fn cached_metadata_and_legacy_records() {
+    let list = object("docs/a", "one", 3);
+    let (storage, rx) = server(vec![
+        (OK, list.clone()),
+        (OK, list.clone()),
+        (OK, "one".into()),
+        (OK, list.clone()),
+        (OK, list.clone()),
+        (OK, list.clone()),
+        (OK, list),
+        (OK, String::new()),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a");
+    let mut binding = Binding::prepare(&storage, Origin::Cloud, "docs", dir.path(), &[]).unwrap();
+    binding.sync(&storage);
+    let stamp = binding.versions["a"].modified.unwrap();
+    let mut json = serde_json::to_value(&binding).unwrap();
+    json["versions"]["a"]
+        .as_object_mut()
+        .unwrap()
+        .remove("modified");
+    binding = serde_json::from_value(json).unwrap();
+    binding.sync(&storage);
+    assert_eq!(binding.versions["a"].modified, Some(stamp));
+
+    let set_time = |t| {
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(t)
+            .unwrap()
+    };
+    let later = stamp + Duration::from_secs(10);
+    set_time(later);
+    binding.sync(&storage);
+    assert_eq!(binding.versions["a"].modified, Some(later));
+    // Equal size and timestamp reuse the cached digest until the timestamp changes.
+    fs::write(&path, "two").unwrap();
+    set_time(later);
+    binding.sync(&storage);
+    assert_eq!(binding.error, None);
+    assert_eq!(rx.try_iter().count(), 6);
+    set_time(stamp);
+    binding.sync(&storage);
+    assert_eq!(binding.error, None);
+    assert!(rx.try_iter().last().unwrap().ends_with("two"));
+}
+
+#[test]
+fn local_delete_requires_unchanged_cloud_and_conditional_request() {
+    let list = object("docs/a", "one", 3);
+    let (storage, rx) = server(vec![
+        (OK, list.clone()),
+        (OK, list.clone()),
+        (OK, "one".into()),
+        (OK, object("docs/a", "two", 3)),
+        (OK, list.clone()),
+        (
+            "412 Precondition Failed",
+            "<Error><Code>PreconditionFailed</Code></Error>".into(),
+        ),
+        (OK, list),
+        ("204 No Content", String::new()),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let mut binding = Binding::prepare(&storage, Origin::Cloud, "docs", dir.path(), &[]).unwrap();
+    binding.sync(&storage);
+    fs::remove_file(dir.path().join("a")).unwrap();
+    for _ in 0..2 {
+        binding.sync(&storage);
+        assert!(binding.error.as_deref().unwrap().contains(CONFLICT));
+        assert_eq!(binding.versions.len(), 1);
+    }
+    binding.sync(&storage);
+    assert_eq!(binding.error, None);
+    assert!(binding.versions.is_empty());
+    let calls: Vec<_> = rx.try_iter().collect();
+    assert_eq!(calls.len(), 8);
+    for i in [5, 7] {
+        assert!(calls[i].starts_with("DELETE /shared/docs/a "));
+        assert!(calls[i].contains("if-match: \"one\""));
+    }
+}
+
+#[test]
+fn cloud_delete_checks_content_and_forgets_deleted_files() {
+    let list = object("docs/a", "one", 3);
+    let (storage, rx) = server(vec![
+        (OK, list.clone()),
+        (OK, list),
+        (OK, "one".into()),
+        (OK, listing("")),
+        (OK, listing("")),
+        (OK, listing("")),
+        (OK, listing("")),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a");
+    let mut binding = Binding::prepare(&storage, Origin::Cloud, "docs", dir.path(), &[]).unwrap();
+    binding.sync(&storage);
+    let mut both_deleted = binding.clone();
+    fs::write(&path, "two").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(binding.versions["a"].modified.unwrap())
+        .unwrap();
+    binding.sync(&storage);
+    assert!(binding.error.as_deref().unwrap().contains(CONFLICT));
+    assert_eq!(fs::read(&path).unwrap(), b"two");
+    fs::write(&path, "one").unwrap();
+    binding.sync_with_recycle(&storage, |_| Err(RECYCLE));
+    assert!(binding.error.as_deref().unwrap().contains(RECYCLE));
+    assert_eq!(fs::read(&path).unwrap(), b"one");
+    assert!(binding.versions.contains_key("a"));
+    let bin = tempfile::tempdir().unwrap();
+    let recycled = bin.path().join("a");
+    binding.sync_with_recycle(&storage, |file| {
+        fs::rename(file, &recycled).map_err(|_| RECYCLE)
+    });
+    assert_eq!(fs::read(recycled).unwrap(), b"one");
+    assert_eq!(binding.error, None);
+    assert!(!path.exists());
+    assert!(binding.versions.is_empty());
+    both_deleted.sync(&storage);
+    assert_eq!(both_deleted.error, None);
+    assert!(both_deleted.versions.is_empty());
+    assert!(rx.try_iter().all(|r| r.starts_with("GET ")));
 }

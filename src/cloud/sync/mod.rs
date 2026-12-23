@@ -10,6 +10,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 use uuid::Uuid;
 
@@ -18,6 +19,7 @@ mod tests;
 
 type Result<T> = std::result::Result<T, &'static str>;
 const LOCAL: &str = "无法访问本地目录，请检查路径和读写权限";
+const RECYCLE: &str = "无法将本地文件移入系统回收站，已停止同步";
 const UNSAFE: &str = "文件路径无效、含链接或存在同名冲突，请检查目录";
 const CONFLICT: &str = "两端文件均有更改，已停止同步以避免覆盖";
 const CHUNK: usize = 8 * 1024 * 1024;
@@ -33,6 +35,14 @@ struct Version {
     digest: String,
     etag: String,
     size: u64,
+    #[serde(default)]
+    modified: Option<SystemTime>,
+}
+
+fn modified(meta: &fs::Metadata) -> Option<SystemTime> {
+    meta.modified()
+        .ok()
+        .filter(|time| *time >= SystemTime::UNIX_EPOCH)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -202,7 +212,7 @@ impl Binding {
         })
     }
 
-    pub fn files(&self) -> Vec<SyncFile> {
+      pub fn files(&self) -> Vec<SyncFile> {
         self.versions
             .iter()
             .map(|(path, version)| SyncFile {
@@ -221,8 +231,14 @@ impl Binding {
     }
 
     pub fn sync(&mut self, storage: &Storage) {
+        self.sync_with_recycle(storage, |path| trash::delete(path).map_err(|_| RECYCLE));
+    }
+
+    fn sync_with_recycle(&mut self, storage: &Storage, recycle: impl Fn(&Path) -> Result<()>) {
         let mut current = None;
-        let result = run(storage, async |op| self.transfer(&op, &mut current).await);
+        let result = run(storage, async |op| {
+            self.transfer(&op, &mut current, &recycle).await
+        });
         self.running = false;
         self.error = result.err().map(|error| match current {
             Some(key) => format!("{error} · {key}"),
@@ -230,7 +246,12 @@ impl Binding {
         });
     }
 
-    async fn transfer(&mut self, op: &Operator, current: &mut Option<String>) -> Result<()> {
+    async fn transfer(
+        &mut self,
+        op: &Operator,
+        current: &mut Option<String>,
+        recycle: &impl Fn(&Path) -> Result<()>,
+    ) -> Result<()> {
         if self.local.canonicalize().map_err(|_| LOCAL)? != self.local
             || !self.prefix.strip_suffix('/').is_some_and(valid_component)
         {
@@ -275,23 +296,45 @@ impl Binding {
                 return Err(CONFLICT);
             }
         }
+        // Finish copies before propagating deletions (including renames).
+        let mut deletions = Vec::new();
+        self.versions
+            .retain(|key, _| local.contains(key) || objects.contains_key(key));
         for key in keys {
             *current = Some(key.clone());
             let path = self.local.join(key);
             let object = format!("{}{key}", self.prefix);
-            let previous = self.versions.get(key);
+            let previous = self.versions.get_mut(key);
             let cloud = objects.get(key);
+            if previous.is_some() && (cloud.is_none() || !local.contains(key)) {
+                deletions.push(key);
+                continue;
+            }
             let version = match cloud {
                 None => upload(op, &object, &path, None).await?,
                 Some((etag, size)) if !local.contains(key) => {
                     download(op, &object, &path, None, etag, *size).await?
                 }
                 Some((etag, size)) => {
+                    let meta = fs::metadata(&path).map_err(|_| LOCAL)?;
+                    let modified = modified(&meta);
+                    let cached = previous.as_ref().is_some_and(|v| {
+                        modified.is_some() && v.modified == modified && v.size == meta.len()
+                    });
+                    let cloud_changed = previous.as_ref().is_none_or(|v| v.etag != *etag);
+                    if cached && !cloud_changed {
+                        continue;
+                    }
+                    // Verify the actual bytes before any overwrite, even on a cache hit.
                     let digest = hash(&path)?;
-                    let local_changed = previous.is_none_or(|v| v.digest != digest);
-                    let cloud_changed = previous.is_none_or(|v| v.etag != *etag);
+                    let local_changed = previous.as_ref().is_none_or(|v| v.digest != digest);
                     match (local_changed, cloud_changed) {
-                        (false, false) => continue,
+                        (false, false) => {
+                            if let Some(v) = previous {
+                                v.modified = modified;
+                            }
+                            continue;
+                        }
                         (true, false) => upload(op, &object, &path, Some(etag)).await?,
                         (false, true) => {
                             download(op, &object, &path, Some(digest), etag, *size).await?
@@ -299,7 +342,7 @@ impl Binding {
                         // The app may have stopped after a transfer but before saving
                         // its version. Only resume when the bytes actually match.
                         (true, true) => {
-                            if fs::metadata(&path).map_err(|_| LOCAL)?.len() != *size
+                            if meta.len() != *size
                                 || read_object(op, &object, etag, *size, std::io::sink()).await?
                                     != digest
                             {
@@ -309,6 +352,7 @@ impl Binding {
                                 digest,
                                 etag: etag.clone(),
                                 size: *size,
+                                modified,
                             }
                         }
                     }
@@ -316,8 +360,30 @@ impl Binding {
             };
             self.versions.insert(key.clone(), version);
         }
-        self.versions
-            .retain(|key, _| local.contains(key) || objects.contains_key(key));
+        for key in deletions {
+            *current = Some(key.clone());
+            let path = self.local.join(key);
+            let previous = &self.versions[key];
+            if let Some((etag, size)) = objects.get(key) {
+                if *etag != previous.etag
+                    || *size != previous.size
+                    || path.try_exists().map_err(|_| LOCAL)?
+                {
+                    return Err(CONFLICT);
+                }
+                op.delete_with(&format!("{}{key}", self.prefix))
+                    .if_match(etag)
+                    .await
+                    .map_err(remote)?;
+            } else {
+                // A restored timestamp can hide edits. Never delete on metadata alone.
+                if hash(&path)? != previous.digest {
+                    return Err(CONFLICT);
+                }
+                recycle(&path)?;
+            }
+            self.versions.remove(key);
+        }
         self.initial = None;
         Ok(())
     }
@@ -349,6 +415,9 @@ async fn download(
     fs::create_dir_all(dir).map_err(|_| LOCAL)?;
     let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|_| LOCAL)?;
     let digest = read_object(op, key, etag, size, &mut temp).await?;
+    // Windows may finalize the timestamp only when the writer closes.
+    let temp = temp.into_temp_path();
+    let modified = fs::metadata(&temp).ok().and_then(|m| modified(&m));
     if let Some(old) = old {
         if hash(path)? != old {
             return Err(CONFLICT);
@@ -361,6 +430,7 @@ async fn download(
         digest,
         etag: etag.to_owned(),
         size,
+        modified,
     })
 }
 
@@ -389,6 +459,7 @@ async fn read_object(
 
 async fn upload(op: &Operator, key: &str, path: &Path, etag: Option<&str>) -> Result<Version> {
     let mut file = fs::File::open(path).map_err(|_| LOCAL)?;
+    let modified = modified(&file.metadata().map_err(|_| LOCAL)?);
     let writer = op.writer_with(key).chunk(CHUNK);
     let mut writer = match etag {
         Some(tag) => writer.if_match(tag),
@@ -425,5 +496,6 @@ async fn upload(op: &Operator, key: &str, path: &Path, etag: Option<&str>) -> Re
         digest: hex::encode(digest.finalize()),
         etag,
         size,
+        modified,
     })
 }
