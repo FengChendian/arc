@@ -182,7 +182,11 @@ impl MainApp {
             }
             text
         };
-        let completed = count > 0
+        let completed = entry
+            .binding
+            .as_ref()
+            .is_none_or(|b| !b.running && b.initial.is_none() && b.error.is_none())
+            && count > 0
             && task.is_none()
             && entry.files.iter().all(|file| file.status == Status::Done);
         base::Button::new(("entry", index))
@@ -229,6 +233,15 @@ impl MainApp {
                     ),
             )
             .when_some(task, |button, task| button.child(task.preview(cx)))
+            .when_some(entry.binding.as_ref(), |button, binding| {
+                if binding.running {
+                    button.child(Status::Syncing.badge(cx))
+                } else if binding.error.is_some() || binding.initial.is_some() {
+                    button.child(Status::Paused.badge(cx))
+                } else {
+                    button
+                }
+            })
             .when(completed, |button| button.child(Status::Done.badge(cx)))
             .child(
                 Icon::new(IconName::ChevronRight)
@@ -303,6 +316,9 @@ impl MainApp {
             Route::EntryDetail(index) => {
                 let entry = &self.workspace.entries[index];
                 let kind = entry.kind;
+                let body = body.when_some(entry.binding.as_ref(), |body, binding| {
+                    body.child(self.sync_panel(index, binding, cx))
+                });
                 let body = body.when(!entry.description.is_empty(), |body| {
                     body.child(
                         div()
@@ -316,6 +332,12 @@ impl MainApp {
                 });
                 if self.has_matching_files("") {
                     body.child(self.file_list(&query, cx))
+                } else if entry
+                    .binding
+                    .as_ref()
+                    .is_some_and(|b| b.running || b.error.is_some() || b.initial.is_some())
+                {
+                    body
                 } else {
                     body.child(empty_state(
                         kind.icon(),

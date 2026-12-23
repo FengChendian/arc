@@ -1,24 +1,40 @@
-use crate::{MainApp, workspace::Kind};
+use crate::{
+    MainApp,
+    cloud::{self, Binding, Origin, Storage},
+    workspace::{Kind, Route},
+};
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme, Icon, WindowExt,
+        ActiveTheme, Disableable, Icon, WindowExt,
         button::{Button, ButtonVariants},
         dialog::DialogFooter,
         h_flex,
         input::{Input, InputEvent, InputState},
+        menu::{DropdownMenu, PopupMenuItem},
         v_flex,
     },
     prelude::FluentBuilder,
     *,
 };
-use std::cell::Cell;
+use std::path::PathBuf;
 
 struct CreateForm {
     owner: WeakEntity<MainApp>,
     kind: Kind,
+    origin: Origin,
+    profiles: Vec<Storage>,
+    selected: usize,
+    folders: Vec<String>,
+    folder: Option<String>,
+    loading: bool,
+    listing_id: u64,
+    listing_error: Option<&'static str>,
     name: Entity<InputState>,
     description: Entity<InputState>,
+    local: Entity<InputState>,
+    prefix: Entity<InputState>,
+    busy: bool,
     error: Option<&'static str>,
 }
 
@@ -26,112 +42,417 @@ impl CreateForm {
     fn new(
         owner: WeakEntity<MainApp>,
         kind: Kind,
+        profiles: Vec<Storage>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (example, hint) = match kind {
-            Kind::Project => ("例如「毕业设计」", "简要说明项目目标"),
-            Kind::Library => ("例如「研究文献」", "描述这个库要收集的资料"),
+        let mut input = |hint| {
+            let field = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
+            cx.subscribe(&field, |form, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) && form.error.take().is_some() {
+                    cx.notify();
+                }
+            })
+            .detach();
+            field
         };
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder(example));
-        let description = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
-        cx.subscribe(&name, |form, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) && form.error.take().is_some() {
-                cx.notify();
-            }
-        })
-        .detach();
-        Self {
+        let mut form = Self {
             owner,
             kind,
-            name,
-            description,
+            profiles,
+            origin: Origin::Cloud,
+            selected: 0,
+            folders: vec![],
+            folder: None,
+            loading: false,
+            listing_id: 0,
+            listing_error: None,
+            busy: false,
             error: None,
+            name: input(match kind {
+                Kind::Project => "例如「毕业设计」",
+                Kind::Library => "例如「研究文献」",
+            }),
+            description: input("选填"),
+            local: input("选择或输入本地文件夹路径"),
+            prefix: input("留空时使用上方名称"),
+        };
+        form.load_folders(cx);
+        form
+    }
+
+    fn load_folders(&mut self, cx: &mut Context<Self>) {
+        self.listing_id += 1;
+        self.loading = false;
+        self.folder = None;
+        self.folders.clear();
+        self.listing_error = None;
+        self.error = None;
+        let Some(profile) = self.profiles.get(self.selected).cloned() else {
+            return;
+        };
+        if self.origin == Origin::Local {
+            return;
+        }
+        self.loading = true;
+        let listing_id = self.listing_id;
+        let task = cx
+            .background_executor()
+            .spawn(async move { cloud::directories(&profile) });
+        cx.spawn(async move |form, cx| {
+            let result = task.await;
+            _ = form.update(cx, |form, cx| {
+                if form.listing_id != listing_id {
+                    return;
+                }
+                form.loading = false;
+                match result {
+                    Ok(names) => form.folders = names,
+                    Err(err) => form.listing_error = Some(err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择文件夹".into()),
+        });
+        cx.spawn_in(window, async move |form, cx| {
+            let result = paths.await;
+            _ = form.update_in(cx, |form, window, cx| {
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.first() {
+                            form.local.update(cx, |input, cx| {
+                                input.set_value(path.to_string_lossy().into_owned(), window, cx)
+                            });
+                            if form.origin == Origin::Local
+                                && form.name.read(cx).value().is_empty()
+                                && let Some(name) = path.file_name()
+                            {
+                                form.name.update(cx, |input, cx| {
+                                    input.set_value(name.to_string_lossy().into_owned(), window, cx)
+                                });
+                            }
+                        }
+                    }
+                    Ok(Ok(None)) => (),
+                    _ => form.error = Some("无法打开文件夹选择器，请直接输入路径"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if let Err(error) = self.start(window, cx) {
+            self.error = Some(error);
+            cx.notify();
         }
     }
 
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let name = self.name.read(cx).value();
-        let note = self.description.read(cx).value();
-        let result = self.owner.update(cx, |app, cx| {
-            app.workspace.create(self.kind, &name, &note)?;
-            app.home_scroll.set_offset(Point::default());
-            app.filter = crate::files::FileFilter::All;
-            app.search
-                .update(cx, |input, cx| input.set_value("", window, cx));
-            cx.notify();
-            Ok(())
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), &'static str> {
+        let profile = self
+            .profiles
+            .get(self.selected)
+            .cloned()
+            .ok_or("请先添加云端存储")?;
+        let name = self.name.read(cx).value().trim().to_owned();
+        let description = self.description.read(cx).value();
+        let local = PathBuf::from(self.local.read(cx).value().trim());
+        let origin = self.origin;
+        let app = self.owner.upgrade().ok_or("工作区已关闭")?;
+        let workspace = &app.read(cx).workspace;
+        workspace.validate_name(self.kind, &name)?;
+        let directory = match origin {
+            Origin::Cloud => self.folder.clone().ok_or("请选择已有云端目录")?,
+            Origin::Local => {
+                let custom = self.prefix.read(cx).value();
+                if custom.trim().is_empty() {
+                    name.clone()
+                } else {
+                    custom.trim().to_owned()
+                }
+            }
+        };
+        workspace.validate_directory(&profile, &directory)?;
+        let reserved = workspace.reserved_paths();
+        self.error = None;
+        self.busy = true;
+        cx.notify();
+        window.refresh();
+        let task = cx.background_executor().spawn(async move {
+            Binding::prepare(&profile, origin, &directory, &local, &reserved)
         });
-        if let Ok(Err(error)) = result {
-            self.error = Some(error);
-            self.name.focus_handle(cx).focus(window, cx);
-            cx.notify();
-            return false;
-        }
-        true
+        cx.spawn_in(window, async move |form, cx| {
+            let result = task.await;
+            _ = form.update_in(cx, |form, window, cx| {
+                form.busy = false;
+                let saved = result.and_then(|binding| {
+                    app.update(cx, |app, cx| {
+                        app.workspace
+                            .add_entry(form.kind, &name, &description, Some(binding))?;
+                        let index = app.workspace.entries.len() - 1;
+                        app.navigate(Route::EntryDetail(index), window, cx);
+                        app.sync_entry(index, cx);
+                        Ok(())
+                    })
+                });
+                match saved {
+                    Ok(()) => window.close_dialog(cx),
+                    Err(err) => form.error = Some(err),
+                }
+                window.refresh();
+                cx.notify();
+            });
+        })
+        .detach();
+        Ok(())
+    }
+
+    fn picker(&self, storage: bool, cx: &Context<Self>) -> impl IntoElement {
+        let (id, items, current, hint) = if storage {
+            (
+                "new-storage",
+                self.profiles
+                    .iter()
+                    .map(|p| format!("{}  ·  {}", p.name, p.bucket))
+                    .collect::<Vec<_>>(),
+                Some(self.selected),
+                "选择云端存储",
+            )
+        } else {
+            let hint = if self.loading {
+                "正在读取云端目录…"
+            } else if self.folders.is_empty() {
+                "暂无可选目录"
+            } else {
+                "选择已有的一级目录"
+            };
+            (
+                "new-directory",
+                self.folders.clone(),
+                self.folders
+                    .iter()
+                    .position(|f| Some(f) == self.folder.as_ref()),
+                hint,
+            )
+        };
+        let form = cx.weak_entity();
+        let text = current
+            .and_then(|i| items.get(i))
+            .cloned()
+            .unwrap_or_else(|| hint.into());
+        let disabled = self.busy || items.is_empty() || (!storage && self.loading);
+        Button::new(id)
+            .outline()
+            .w_full()
+            .disabled(disabled)
+            .accessibility_label(text.clone())
+            .child(div().flex_1().min_w_0().truncate().child(text))
+            .child(Icon::new(IconName::ChevronDown).size_4())
+            .dropdown_menu(move |mut menu, _, _| {
+                menu = menu.min_w(px(280.)).max_h(px(220.)).scrollable(true);
+                for (i, label) in items.iter().enumerate() {
+                    let form = form.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label.clone())
+                            .checked(current == Some(i))
+                            .on_click(move |_, window, cx| {
+                                _ = form.update(cx, |form, cx| {
+                                    if form.busy || (!storage && form.loading) {
+                                        return;
+                                    }
+                                    if storage {
+                                        if form.selected != i {
+                                            form.selected = i;
+                                            form.load_folders(cx);
+                                        }
+                                    } else if let Some(folder) = form.folders.get(i).cloned() {
+                                        let name = form.name.read(cx).value();
+                                        if name.is_empty()
+                                            || form.folder.as_deref() == Some(name.as_ref())
+                                        {
+                                            form.name.update(cx, |input, cx| {
+                                                input.set_value(folder.clone(), window, cx)
+                                            });
+                                        }
+                                        form.folder = Some(folder);
+                                        form.error = None;
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
     }
 }
 
 impl Render for CreateForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let cloud = self.origin == Origin::Cloud;
+        let busy = self.busy;
+        let field = |label: SharedString| {
+            v_flex()
+                .flex_shrink_0()
+                .min_w_0()
+                .gap_1()
+                .child(div().font_weight(FontWeight::MEDIUM).child(label))
+        };
+        let mode = |origin, id, icon, label| {
+            Button::new(id)
+                .flex_1()
+                .icon(Icon::new(icon))
+                .label(label)
+                .when(self.origin == origin, |b| b.primary())
+                .disabled(busy)
+                .on_click(cx.listener(move |form, _, window, cx| {
+                    if form.origin != origin {
+                        form.origin = origin;
+                        form.local
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        form.load_folders(cx);
+                        window.refresh();
+                        cx.notify();
+                    }
+                }))
+        };
         let name_label = SharedString::from(format!("{}名称", self.kind.label()));
+        let local_label = if cloud {
+            "本地目标目录（空文件夹）"
+        } else {
+            "本地源目录"
+        };
         v_flex()
-            .gap_4()
+            .gap_3()
             .child(
-                v_flex()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(name_label.clone()),
-                    )
-                    .child(
-                        Input::new(&self.name)
-                            .id("new-name")
-                            .aria_label(name_label)
-                            .prefix(
-                                Icon::new(self.kind.icon())
-                                    .size_4()
-                                    .text_color(theme.muted_foreground),
-                            )
-                            .when(self.error.is_some(), |input| {
-                                input.border_color(theme.danger)
-                            }),
-                    )
-                    .when_some(self.error, |field, error| {
-                        field.child(
-                            div()
-                                .id("form-error")
-                                .test_support()
-                                .role(Role::Alert)
-                                .aria_label(error)
-                                .text_sm()
-                                .text_color(theme.danger)
-                                .child(error),
-                        )
-                    }),
+                h_flex()
+                    .gap_2()
+                    .child(mode(
+                        Origin::Cloud,
+                        "from-cloud",
+                        IconName::CloudDownload,
+                        "从云端拉取",
+                    ))
+                    .child(mode(
+                        Origin::Local,
+                        "from-local",
+                        IconName::CloudUpload,
+                        "从本地上传",
+                    )),
             )
             .child(
-                v_flex()
-                    .gap_1p5()
+                h_flex()
+                    .gap_3()
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().font_weight(FontWeight::MEDIUM).child("说明"))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("选填"),
-                            ),
+                        field(name_label.clone()).flex_1().child(
+                            Input::new(&self.name)
+                                .id("new-name")
+                                .aria_label(name_label)
+                                .disabled(busy),
+                        ),
                     )
                     .child(
-                        Input::new(&self.description)
-                            .id("new-description")
-                            .aria_label("说明"),
+                        field("说明".into()).flex_1().child(
+                            Input::new(&self.description)
+                                .id("new-description")
+                                .aria_label("说明")
+                                .disabled(busy),
+                        ),
                     ),
             )
+            .child(field("云端存储 · Bucket".into()).child(self.picker(true, cx)))
+            .map(|body| {
+                if cloud {
+                    body.child(
+                        field("已有云端目录".into()).child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().child(self.picker(false, cx)))
+                                .child(
+                                    Button::new("refresh-folders")
+                                        .outline()
+                                        .icon(Icon::new(IconName::RefreshCw))
+                                        .tooltip("刷新云端目录")
+                                        .accessibility_label("刷新云端目录")
+                                        .disabled(busy || self.loading)
+                                        .loading(self.loading)
+                                        .on_click(cx.listener(|form, _, _, cx| {
+                                            form.load_folders(cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                    )
+                } else {
+                    body.child(
+                        field("新建云端目录".into()).child(
+                            Input::new(&self.prefix)
+                                .id("new-prefix")
+                                .aria_label("新建云端目录")
+                                .disabled(busy),
+                        ),
+                    )
+                }
+            })
+            .child(
+                field(local_label.into()).child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Input::new(&self.local)
+                                .id("new-local")
+                                .aria_label(local_label)
+                                .flex_1()
+                                .min_w_0()
+                                .disabled(busy),
+                        )
+                        .child(
+                            Button::new("choose-folder")
+                                .outline()
+                                .label("浏览…")
+                                .disabled(busy)
+                                .on_click(
+                                    cx.listener(|form, _, window, cx| form.browse(window, cx)),
+                                ),
+                        ),
+                ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(if cloud {
+                        "仅拉取所选目录的文件。修改后可在详情页手动同步。"
+                    } else {
+                        "将在此 Bucket 下创建独立目录，上传源目录内所有文件（含隐藏文件）。"
+                    }),
+            )
+            .when_some(self.error.or(self.listing_error), |body, error| {
+                body.child(
+                    div()
+                        .id("form-error")
+                        .test_support()
+                        .role(Role::Alert)
+                        .aria_label(error)
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .child(error),
+                )
+            })
     }
 }
 
@@ -142,44 +463,78 @@ impl MainApp {
             .min_w(px(100.))
             .icon(Icon::new(IconName::Plus))
             .label(kind.create_label())
-            .on_click(cx.listener(move |_, _, window, cx| {
+            .on_click(cx.listener(move |app, _, window, cx| {
+                let profiles: Vec<_> = app
+                    .workspace
+                    .storage
+                    .iter()
+                    .filter(|s| !s.demo && s.id().is_some())
+                    .cloned()
+                    .collect();
                 let owner = cx.weak_entity();
-                let form = cx.new(|cx| CreateForm::new(owner, kind, window, cx));
-                let initial_focus = Cell::new(true);
-                window.open_dialog(cx, move |dialog, window, cx| {
-                    if initial_focus.replace(false) {
-                        form.read(cx).name.focus_handle(cx).focus(window, cx);
-                    }
+                if profiles.is_empty() {
+                    window.open_dialog(cx, move |dialog, _, _| {
+                        let owner = owner.clone();
+                        dialog
+                            .centered()
+                            .title(kind.create_label())
+                            .child("请先添加云端存储并指定 Bucket，或为已有配置补填密钥。")
+                            .footer(
+                                DialogFooter::new().child(
+                                    Button::new("add-first-storage")
+                                        .primary()
+                                        .label("添加云端存储")
+                                        .on_click(move |_, window, cx| {
+                                            window.close_dialog(cx);
+                                            _ = owner.update(cx, |app, cx| {
+                                                app.storage_dialog(None, window, cx)
+                                            });
+                                        }),
+                                ),
+                            )
+                    });
+                    return;
+                }
+                let form = cx.new(|cx| CreateForm::new(owner, kind, profiles, window, cx));
+                window.open_dialog(cx, move |dialog, _, cx| {
+                    let busy = form.read(cx).busy;
+                    let action = match form.read(cx).origin {
+                        Origin::Cloud => "拉取到本地",
+                        Origin::Local => "创建并上传",
+                    };
                     let confirm = form.clone();
                     let submit = form.clone();
+                    let cancel = form.clone();
                     dialog
                         .centered()
-                        .w(px(440.))
+                        .w(px(520.))
                         .overlay_closable(false)
+                        .close_button(!busy)
+                        .keyboard(!busy)
                         .title(kind.create_label())
                         .child(form.clone())
+                        .on_cancel(move |_, _, cx| !cancel.read(cx).busy)
                         .on_ok(move |_, window, cx| {
-                            confirm.update(cx, |form, cx| form.submit(window, cx))
+                            confirm.update(cx, |form, cx| form.submit(window, cx));
+                            false
                         })
                         .footer(
                             DialogFooter::new()
                                 .child(
                                     Button::new("cancel-create")
                                         .outline()
-                                        .min_w(px(72.))
+                                        .disabled(busy)
                                         .label("取消")
                                         .on_click(|_, window, cx| window.close_dialog(cx)),
                                 )
                                 .child(
                                     Button::new("confirm-create")
                                         .primary()
-                                        .min_w(px(72.))
-                                        .label("创建")
+                                        .disabled(busy)
+                                        .loading(busy)
+                                        .label(if busy { "正在验证…" } else { action })
                                         .on_click(move |_, window, cx| {
-                                            if submit.update(cx, |form, cx| form.submit(window, cx))
-                                            {
-                                                window.close_dialog(cx);
-                                            }
+                                            submit.update(cx, |form, cx| form.submit(window, cx))
                                         }),
                                 ),
                         )

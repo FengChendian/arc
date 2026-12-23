@@ -34,6 +34,8 @@ impl ConnectionStatus {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Storage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<uuid::Uuid>,
     pub name: String,
     pub endpoint: String,
     pub bucket: String,
@@ -51,6 +53,22 @@ pub struct Storage {
 }
 
 impl Storage {
+    // Legacy profiles already have a unique identifier. Keep it across key rotations.
+    pub fn id(&self) -> Option<uuid::Uuid> {
+        self.profile_id.or(self.credential_id)
+    }
+
+    pub(super) fn authorized(&self) -> Result<Self, &'static str> {
+        if self.demo {
+            return Err("演示配置不能用于实际同步");
+        }
+        let mut profile = self.clone();
+        if profile.access_key_id.is_empty() || profile.access_key_secret.is_empty() {
+            credentials::restore(&mut profile)?;
+        }
+        Ok(profile)
+    }
+
     pub(super) fn restore_and_probe(&mut self) {
         self.status = match credentials::restore(self) {
             Ok(()) => s3::probe(self),
@@ -85,6 +103,7 @@ impl Storage {
             return Err("请输入完整的 HTTP 或 HTTPS 服务地址，不含路径或凭据");
         }
         if bucket.is_empty()
+            || bucket == "."
             || bucket.contains("..")
             || !bucket
                 .bytes()
@@ -128,6 +147,18 @@ mod tests {
         assert!(!data.to_string().contains("test-secret"));
         let restored: Storage = serde_json::from_value(data).unwrap();
         assert_eq!(restored.status, ConnectionStatus::Disconnected);
+    }
+
+    #[test]
+    fn registration_requires_a_bucket() {
+        for bucket in ["", ".", "a/b"] {
+            assert!(
+                Storage::parse(
+                    ["Backup", "https://example.org", bucket, "us-east-1"].map(str::to_owned)
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

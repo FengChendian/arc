@@ -13,7 +13,7 @@ fn virtual_host(endpoint: &str) -> bool {
     })
 }
 
-async fn list_one(storage: &Storage) -> opendal::Result<()> {
+pub(super) fn operator(storage: &Storage) -> opendal::Result<Operator> {
     let mut builder = S3::default()
         .endpoint(&storage.endpoint)
         .bucket(&storage.bucket)
@@ -25,7 +25,12 @@ async fn list_one(storage: &Storage) -> opendal::Result<()> {
     if virtual_host(&storage.endpoint) {
         builder = builder.enable_virtual_host_style();
     }
-    let op = Operator::new(builder)?;
+    Ok(Operator::new(builder)?
+        .layer(opendal::layers::TimeoutLayer::default().with_io_timeout(Duration::from_secs(45))))
+}
+
+async fn list_one(storage: &Storage) -> opendal::Result<()> {
+    let op = operator(storage)?;
     // Operator::check accepts NotFound, which can also mean a missing bucket.
     let mut list = op.lister_with("/").limit(1).await?;
     list.next().await.transpose()?;

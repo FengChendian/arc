@@ -41,6 +41,7 @@ pub fn populate(workspace: &mut Workspace) {
     workspace.entries.push(Entry {
         kind: Kind::Project,
         name: "Thesis".into(),
+        binding: None,
         description: String::new(),
         files: vec![
             file("main.tex", IconName::FileCode, "42 KB", "刚刚"),
@@ -50,6 +51,7 @@ pub fn populate(workspace: &mut Workspace) {
     workspace.entries.push(Entry {
         kind: Kind::Library,
         name: "论文资料库".into(),
+        binding: None,
         description: String::new(),
         files: vec![
             file(

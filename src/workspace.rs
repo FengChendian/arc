@@ -1,5 +1,5 @@
 use crate::{
-    cloud::{Storage, credentials},
+    cloud::{Binding, Storage, credentials},
     files::SyncFile,
     tasks::{Status, SyncTask},
 };
@@ -42,6 +42,8 @@ pub struct Entry {
     pub kind: Kind,
     pub name: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<Binding>,
     #[serde(skip)]
     pub files: Vec<SyncFile>,
 }
@@ -96,6 +98,11 @@ impl Workspace {
         crate::demo::populate(&mut workspace);
         workspace.local_start = workspace.entries.len();
         workspace.entries.extend(result.unwrap_or_default());
+        for entry in &mut workspace.entries {
+            if let Some(binding) = &entry.binding {
+                entry.files = binding.files();
+            }
+        }
         workspace
     }
 
@@ -168,12 +175,7 @@ impl Workspace {
         self.task.as_ref().filter(|task| task.project == index)
     }
 
-    pub fn create(
-        &mut self,
-        kind: Kind,
-        name: &str,
-        description: &str,
-    ) -> Result<(), &'static str> {
+    pub fn validate_name(&self, kind: Kind, name: &str) -> Result<(), &'static str> {
         let name = name.trim();
         if name.is_empty() {
             return Err("请输入名称");
@@ -190,10 +192,66 @@ impl Workspace {
             return Err("无法读取本地工作区，请检查文件后重试");
         }
 
+        Ok(())
+    }
+
+    pub fn reserved_paths(&self) -> Vec<PathBuf> {
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.binding.as_ref().map(|b| b.local.clone()))
+            .chain(
+                self.path
+                    .as_ref()
+                    .and_then(|p| p.parent()?.canonicalize().ok()),
+            )
+            .collect()
+    }
+
+    pub fn profile(&self, id: uuid::Uuid) -> Option<&Storage> {
+        self.storage.iter().find(|s| s.id() == Some(id) && !s.demo)
+    }
+
+    pub fn validate_directory(
+        &self,
+        storage: &Storage,
+        directory: &str,
+    ) -> Result<(), &'static str> {
+        for binding in self.entries.iter().filter_map(|e| e.binding.as_ref()) {
+            if binding.prefix.strip_suffix('/') == Some(directory)
+                && self.profile(binding.storage_id).is_some_and(|s| {
+                    s.endpoint.trim_end_matches('/') == storage.endpoint.trim_end_matches('/')
+                        && s.bucket == storage.bucket
+                })
+            {
+                return Err("该云端目录已关联其他项目或库");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn create(
+        &mut self,
+        kind: Kind,
+        name: &str,
+        description: &str,
+    ) -> Result<(), &'static str> {
+        self.add_entry(kind, name, description, None)
+    }
+
+    pub fn add_entry(
+        &mut self,
+        kind: Kind,
+        name: &str,
+        description: &str,
+        binding: Option<Binding>,
+    ) -> Result<(), &'static str> {
+        self.validate_name(kind, name)?;
         self.entries.push(Entry {
             kind,
-            name: name.into(),
+            name: name.trim().into(),
             description: description.trim().into(),
+            binding,
             files: Vec::new(),
         });
         if self.save().is_err() {
@@ -221,6 +279,18 @@ impl Workspace {
             return Err("无法修改内置演示配置");
         }
         let old_id = old.and_then(|s| s.credential_id);
+        if let Some(old) = old
+            && self
+                .entries
+                .iter()
+                .filter_map(|e| e.binding.as_ref())
+                .any(|b| Some(b.storage_id) == old.id())
+            && value.as_ref().is_none_or(|v| {
+                v.bucket != old.bucket || v.endpoint != old.endpoint || v.region != old.region
+            })
+        {
+            return Err("该存储已关联项目或库，不能移除或更改服务地址、区域和 Bucket");
+        }
         let mut next = self.storage.clone();
         let mut new_id = None;
         if let Some(mut value) = value {
@@ -234,6 +304,7 @@ impl Workspace {
             }
             // Stage a separate credential so a failed file write leaves the old pair intact.
             new_id = Some(credentials::save(&value)?);
+            value.profile_id = old.and_then(Storage::id).or(new_id);
             value.credential_id = new_id;
             match index {
                 Some(i) => next[i] = value,
@@ -272,7 +343,7 @@ impl Workspace {
         Ok(())
     }
 
-    fn save(&self) -> io::Result<()> {
+    pub fn save(&self) -> io::Result<()> {
         let path = self.path.as_ref().ok_or(io::ErrorKind::NotFound)?;
         Self::write_json(path, &self.entries[self.local_start..])
     }
@@ -334,6 +405,7 @@ mod tests {
         workspace.entries.push(Entry {
             kind: Kind::Project,
             name: "A".into(),
+            binding: None,
             description: String::new(),
             files: vec![],
         });
@@ -480,6 +552,8 @@ mod tests {
         let mut restored = load();
         assert!(credentials::restore(&mut original).is_err());
         let mut saved = restored.storage[initial].clone();
+        assert_eq!(saved.id(), original.id());
+        assert_ne!(saved.credential_id, original.credential_id);
         assert!(saved.access_key_id.is_empty() && saved.access_key_secret.is_empty());
         credentials::restore(&mut saved).unwrap();
         assert_eq!(saved.access_key_secret, "rotated-secret");
