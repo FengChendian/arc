@@ -5,7 +5,9 @@ use crate::{
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme, Collapsible, Icon, h_flex,
+        ActiveTheme, Collapsible, Icon, Sizable,
+        button::{Button, ButtonVariants},
+        h_flex,
         sidebar::{
             Sidebar, SidebarGroup, SidebarItem, SidebarMenu, SidebarMenuItem, SidebarToggleButton,
         },
@@ -117,6 +119,37 @@ impl MainApp {
             .child(tasks)
             .child(item(Route::History, IconName::Clock));
 
+        let mut storage = SidebarMenu::new().gap_1();
+        for (index, profile) in self.workspace.storage.iter().enumerate() {
+            let color = profile.status.color(cx);
+            storage = storage.child(
+                SidebarMenuItem::new(profile.name.clone())
+                    .icon(Icon::new(IconName::Cloud).size_4())
+                    .min_h(px(34.))
+                    .suffix(move |_, _| {
+                        suffix_column().child(div().size_2().rounded_full().bg(color))
+                    })
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.storage_dialog(Some(index), window, cx)
+                    })),
+            );
+        }
+        let owner = cx.weak_entity();
+        let cloud = SidebarGroup::new("云端存储")
+            .suffix(move |_, _| {
+                let owner = owner.clone();
+                Button::new("add-storage")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::Plus).size_4())
+                    .tooltip("添加云端存储")
+                    .accessibility_label("添加云端存储")
+                    .on_click(move |_, window, cx| {
+                        _ = owner.update(cx, |app, cx| app.storage_dialog(None, window, cx));
+                    })
+            })
+            .child(storage);
+
         let settings = SidebarMenu::new()
             .child(item(Route::Settings, IconName::Settings))
             .collapsed(self.collapsed);
@@ -135,6 +168,7 @@ impl MainApp {
             .collapsed(self.collapsed)
             .header(header)
             .child(SidebarGroup::new("工作区").child(menu))
+            .child(cloud)
             .footer(footer)
     }
 }

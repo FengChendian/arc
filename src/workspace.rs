@@ -1,4 +1,5 @@
 use crate::{
+    cloud::{Storage, credentials},
     files::SyncFile,
     tasks::{Status, SyncTask},
 };
@@ -47,6 +48,8 @@ pub struct Entry {
 
 pub struct Workspace {
     path: Option<PathBuf>,
+    pub storage: Vec<Storage>,
+    storage_load_failed: bool,
     pub entries: Vec<Entry>,
     // Built-in entries precede the persisted entries and never go to disk.
     local_start: usize,
@@ -73,8 +76,17 @@ impl Workspace {
                 Err(err) => Err(err),
             },
         );
+        let storage = path.as_ref().map_or(Ok(Vec::new()), |path| {
+            match fs::File::open(path.with_extension("s3.json")) {
+                Ok(file) => Ok(serde_json::from_reader(file)?),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(err) => Err(err),
+            }
+        });
         let mut workspace = Self {
             path,
+            storage_load_failed: storage.is_err(),
+            storage: storage.unwrap_or_default(),
             entries: Vec::new(),
             local_start: 0,
             task: None,
@@ -191,12 +203,85 @@ impl Workspace {
         Ok(())
     }
 
+    pub fn update_storage(
+        &mut self,
+        index: Option<usize>,
+        value: Option<Storage>,
+    ) -> Result<(), &'static str> {
+        if self.storage_load_failed {
+            return Err("无法读取云端存储配置，请检查本地文件");
+        }
+        let path = self
+            .path
+            .as_ref()
+            .ok_or("找不到本地配置目录")?
+            .with_extension("s3.json");
+        let old = index.map(|i| &self.storage[i]);
+        if old.is_some_and(|s| s.demo) {
+            return Err("无法修改内置演示配置");
+        }
+        let old_id = old.and_then(|s| s.credential_id);
+        let mut next = self.storage.clone();
+        let mut new_id = None;
+        if let Some(mut value) = value {
+            if next.iter().enumerate().any(|(i, s)| {
+                Some(i) != index && s.name.to_lowercase() == value.name.to_lowercase()
+            }) {
+                return Err("云端存储名称已存在");
+            }
+            if value.access_key_id.is_empty() || value.access_key_secret.is_empty() {
+                return Err("请填写 Access Key ID 和 Access Key Secret");
+            }
+            // Stage a separate credential so a failed file write leaves the old pair intact.
+            new_id = Some(credentials::save(&value)?);
+            value.credential_id = new_id;
+            match index {
+                Some(i) => next[i] = value,
+                None => next.push(value),
+            }
+        } else if let Some(i) = index {
+            next.remove(i);
+        }
+        let persist = |profiles: &[Storage]| {
+            let local: Vec<_> = profiles.iter().filter(|s| !s.demo).collect();
+            Self::write_json(&path, &local)
+        };
+        let cleanup = || {
+            if let Some(id) = new_id {
+                credentials::delete(id)?;
+            }
+            Ok::<_, &'static str>(())
+        };
+        if persist(&next).is_err() {
+            cleanup()?;
+            return Err("无法保存云端存储配置，请检查写入权限");
+        }
+        if let Some(id) = old_id
+            && !next.iter().any(|s| s.credential_id == Some(id))
+            && let Err(error) = credentials::delete(id)
+        {
+            if persist(&self.storage).is_err() {
+                self.storage = next;
+                self.storage_load_failed = true;
+                return Err("旧凭据清理失败且无法回滚配置，请重启后检查");
+            }
+            cleanup()?;
+            return Err(error);
+        }
+        self.storage = next;
+        Ok(())
+    }
+
     fn save(&self) -> io::Result<()> {
         let path = self.path.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        Self::write_json(path, &self.entries[self.local_start..])
+    }
+
+    fn write_json(path: &std::path::Path, data: &(impl Serialize + ?Sized)) -> io::Result<()> {
         let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         fs::create_dir_all(dir)?;
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer_pretty(&mut temp, &self.entries[self.local_start..])?;
+        serde_json::to_writer_pretty(&mut temp, data)?;
         temp.persist(path)?;
         Ok(())
     }
@@ -352,5 +437,78 @@ mod tests {
         let mut workspace = Workspace::load(Some(path.clone()));
         assert!(workspace.create(Kind::Library, "New", "").is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), "invalid");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "uses a temporary Windows Credential Manager entry"]
+    fn local_profiles_round_trip_without_demo_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.json");
+        let load = || Workspace::load(Some(path.clone()));
+        let mut workspace = load();
+        let initial = usize::from(cfg!(feature = "demo"));
+        assert_eq!(workspace.storage.len(), initial);
+        #[cfg(feature = "demo")]
+        assert_eq!(workspace.storage[0].name, "阿里云 OSS");
+        let mut storage = Storage::test_profile("https://oss-cn-hangzhou.aliyuncs.com").unwrap();
+        storage.access_key_id = "temporary-test-id".into();
+        storage.access_key_secret = "temporary-test-secret".into();
+        workspace
+            .update_storage(None, Some(storage.clone()))
+            .unwrap();
+        let mut original = workspace.storage[initial].clone();
+        original.access_key_id.clear();
+        original.access_key_secret.clear();
+        credentials::restore(&mut original).unwrap();
+        assert_eq!(original.access_key_id, storage.access_key_id);
+        assert_eq!(original.access_key_secret, storage.access_key_secret);
+        original.endpoint = "https://other.example.com".into();
+        assert!(credentials::restore(&mut original).is_err());
+        original.endpoint = storage.endpoint.clone();
+        storage.name = "BACKUP".into();
+        assert!(
+            workspace
+                .update_storage(None, Some(storage.clone()))
+                .is_err()
+        );
+        storage.name = "Archive".into();
+        storage.access_key_secret = "rotated-secret".into();
+        workspace
+            .update_storage(Some(initial), Some(storage))
+            .unwrap();
+        let mut restored = load();
+        assert!(credentials::restore(&mut original).is_err());
+        let mut saved = restored.storage[initial].clone();
+        assert!(saved.access_key_id.is_empty() && saved.access_key_secret.is_empty());
+        credentials::restore(&mut saved).unwrap();
+        assert_eq!(saved.access_key_secret, "rotated-secret");
+        assert_eq!(restored.storage.len(), initial + 1);
+        assert_eq!(restored.storage[initial].name, "Archive");
+        restored.update_storage(Some(initial), None).unwrap();
+        assert!(credentials::restore(&mut saved).is_err());
+        assert_eq!(load().storage.len(), initial);
+        assert_eq!(
+            std::fs::read_to_string(path.with_extension("s3.json")).unwrap(),
+            "[]"
+        );
+    }
+
+    #[test]
+    fn corrupt_storage_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.json");
+        let config = path.with_extension("s3.json");
+        std::fs::write(&config, "invalid").unwrap();
+        let mut workspace = Workspace::load(Some(path));
+        assert!(
+            workspace
+                .update_storage(
+                    None,
+                    Some(Storage::test_profile("https://example.com").unwrap())
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(config).unwrap(), "invalid");
     }
 }

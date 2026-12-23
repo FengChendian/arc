@@ -14,6 +14,18 @@ const STEP_MS: usize = 260;
 const ACTIVE_FILE: &str = "chapters/introduction.tex";
 
 pub fn populate(workspace: &mut Workspace) {
+    workspace.storage.insert(
+        0,
+        crate::cloud::Storage {
+            name: "阿里云 OSS".into(),
+            endpoint: "https://oss-cn-hangzhou.aliyuncs.com".into(),
+            bucket: "arc-demo".into(),
+            region: "cn-hangzhou".into(),
+            demo: true,
+            status: crate::cloud::ConnectionStatus::Connected,
+            ..Default::default()
+        },
+    );
     let project = workspace.entries.len();
     let file = |path: &'static str, icon, size: &'static str, updated: &'static str| SyncFile {
         path: path.into(),

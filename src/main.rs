@@ -1,3 +1,4 @@
+mod cloud;
 mod create;
 #[cfg(feature = "demo")]
 mod demo;
@@ -46,7 +47,8 @@ struct MainApp {
 }
 
 impl MainApp {
-    fn new(workspace: Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(mut workspace: Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::check_storage_on_startup(&mut workspace, cx);
         #[cfg(feature = "demo")]
         demo::subscribe(cx);
         let route = Route::Home(Kind::Project);
