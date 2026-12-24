@@ -5,21 +5,62 @@ use std::time::{Duration, Instant};
 pub const AUTO_SYNC_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 impl Binding {
-    pub(super) fn auto_due(&self, now: Instant) -> bool {
+    // Both modes persist the timer in SyncSchedule. On a drive it only
+    // controls idle cloud checks, never startup, retries or local saves.
+    fn timer_due(&self, now: Instant) -> bool {
         self.schedule.enabled
-            && self.progress.is_none()
-            && (self.error.is_none() || self.retryable)
             && self
                 .last_attempt
                 .is_none_or(|last| now.duration_since(last) >= self.schedule.interval())
     }
 
+    pub(super) fn drive_due(&self, now: Instant) -> bool {
+        if !self.is_drive() || self.progress.is_some() {
+            return false;
+        }
+        if self.last_attempt.is_none() {
+            return true;
+        }
+        if self.error.is_some() {
+            return self.retryable;
+        }
+        #[cfg(windows)]
+        if self.connection.as_ref().is_none_or(|c| c.modified()) {
+            return true;
+        }
+        self.timer_due(now)
+    }
+
+    pub(super) fn local_check_only(&self, now: Instant) -> bool {
+        self.is_drive()
+            && self.last_attempt.is_some()
+            && self.error.is_none()
+            && !self.timer_due(now)
+    }
+
+    pub(super) fn auto_due(&self, now: Instant) -> bool {
+        !self.is_drive()
+            && self.timer_due(now)
+            && self.progress.is_none()
+            && (self.error.is_none() || self.retryable)
+    }
+
     pub fn will_retry(&self) -> bool {
-        self.schedule.enabled && self.error.is_some() && self.retryable
+        (self.is_drive() || self.schedule.enabled) && self.error.is_some() && self.retryable
     }
 }
 
 impl Workspace {
+    pub fn drives_due(&self) -> Vec<usize> {
+        if self.load_failed {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        self.bindings()
+            .filter_map(|(index, b)| b.drive_due(now).then_some(index))
+            .collect()
+    }
+
     pub fn syncing(&self) -> bool {
         self.bindings().any(|(_, b)| b.progress.is_some())
     }
@@ -40,7 +81,7 @@ impl Workspace {
             .map(|(index, _)| index)
     }
 
-    pub fn set_auto_sync(&mut self, index: usize, schedule: SyncSchedule) -> bool {
+    pub fn set_schedule(&mut self, index: usize, schedule: SyncSchedule) -> bool {
         let Some(binding) = &mut self.entries[index].binding else {
             return false;
         };
@@ -52,7 +93,7 @@ impl Workspace {
         if self.save().is_err() {
             let binding = self.entries[index].binding.as_mut().unwrap();
             binding.schedule = old;
-            binding.settings_error = Some("无法保存自动同步设置，请检查磁盘空间和写入权限");
+            binding.settings_error = Some("无法保存检查设置，请检查磁盘空间和写入权限");
             return false;
         }
         true

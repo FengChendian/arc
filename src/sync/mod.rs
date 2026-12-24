@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod drive;
 mod job;
 mod local;
 mod model;
@@ -7,7 +9,7 @@ mod snapshot;
 mod tests;
 mod transfer;
 
-pub use job::{SyncProgress, progress_channel};
+pub use job::{SyncJob, SyncProgress, progress_channel};
 pub use model::{Origin, Status, SyncCommand, SyncFile, SyncSchedule, SyncTask};
 pub use scheduler::AUTO_SYNC_POLL_INTERVAL;
 
@@ -31,6 +33,7 @@ use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, &'static str>;
 const LOCAL: &str = "无法访问本地目录，请检查路径和读写权限";
+const DRIVE_BUSY: &str = "文件正在使用或已再次修改";
 const RECYCLE: &str = "无法将本地文件移入系统回收站，已停止同步";
 const UNSAFE: &str = "文件路径无效、含链接或存在同名冲突，请检查目录";
 const CONFLICT: &str = "两端文件均有更改，已停止同步以避免覆盖";
@@ -38,6 +41,11 @@ const NETWORK: &str = "云端请求失败，请检查网络、服务地址和区
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Binding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drive_id: Option<Uuid>,
+    #[cfg(windows)]
+    #[serde(skip)]
+    connection: Option<std::sync::Arc<drive::Connection>>,
     pub storage_id: Uuid,
     pub prefix: String,
     pub local: PathBuf,
@@ -190,6 +198,9 @@ impl Binding {
             }
         })?;
         Ok(Self {
+            drive_id: None,
+            #[cfg(windows)]
+            connection: None,
             storage_id,
             prefix,
             local,
@@ -210,6 +221,21 @@ impl Binding {
         self
     }
 
+    pub fn into_drive(mut self) -> Result<Self> {
+        if !cfg!(windows) || self.initial != Some(Origin::Cloud) {
+            return Err("同步盘需要 Windows 和已有云端目录");
+        }
+        #[cfg(windows)]
+        drive::validate_root(&self.local)?;
+        self.drive_id = Some(Uuid::new_v4());
+        self.schedule = SyncSchedule::NEW;
+        Ok(self)
+    }
+
+    pub fn is_drive(&self) -> bool {
+        self.drive_id.is_some()
+    }
+
     fn files(&self) -> Vec<SyncFile> {
         self.versions
             .iter()
@@ -226,7 +252,7 @@ impl Binding {
             Status::Syncing
         } else if self.error.is_some() {
             Status::Failed
-        } else if self.initial.is_some() && self.schedule.enabled {
+        } else if self.initial.is_some() && (self.schedule.enabled || self.is_drive()) {
             Status::Pending
         } else if self.initial.is_some() {
             Status::Paused
@@ -248,7 +274,16 @@ impl Binding {
         {
             return Err(UNSAFE);
         }
-        let local = local_files(&self.local)?;
+        let local = if self.is_drive() {
+            #[cfg(windows)]
+            {
+                local::scan(&self.local, drive::placeholder)?
+            }
+            #[cfg(not(windows))]
+            return Err("同步盘仅支持 Windows");
+        } else {
+            local_files(&self.local)?
+        };
         let mut objects = BTreeMap::new();
         let mut listing = op
             .lister_with(&self.prefix)
@@ -272,6 +307,12 @@ impl Binding {
                 key.to_owned(),
                 (etag.to_owned(), item.metadata().content_length()),
             );
+        }
+        #[cfg(windows)]
+        if self.is_drive() {
+            return self
+                .sync_drive(op, (&local, &objects), current, recycle, report, changed)
+                .await;
         }
         let keys: BTreeSet<_> = local.iter().chain(objects.keys()).collect();
         let mut seen = BTreeSet::new();

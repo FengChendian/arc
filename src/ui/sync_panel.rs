@@ -46,53 +46,72 @@ impl MainApp {
         let Some((_, input)) = self.interval_editor.as_ref().filter(|(i, _)| *i == index) else {
             return;
         };
-        let current = self.workspace.entries[index]
-            .binding
-            .as_ref()
-            .unwrap()
-            .schedule;
-        if let Ok(schedule) = current.with_minutes(&input.read(cx).value())
-            && self.workspace.set_auto_sync(index, schedule)
+        let binding = self.workspace.entries[index].binding.as_ref().unwrap();
+        let drive = binding.is_drive();
+        if let Ok(schedule) = binding.schedule.with_minutes(&input.read(cx).value())
+            && self.workspace.set_schedule(index, schedule)
         {
             self.interval_editor = None;
-            self.sync_due(cx);
+            if !drive {
+                self.sync_due(cx);
+            }
         }
         cx.notify();
     }
 
     fn schedule_controls(&self, index: usize, binding: &Binding, cx: &Context<Self>) -> Div {
         let schedule = binding.schedule;
+        let drive = binding.is_drive();
         let row = h_flex()
             .gap_2()
             .child(
                 Switch::new(("auto-sync", index))
                     .small()
-                    .label("自动同步")
+                    .label(if drive {
+                        "定期检查云端更新"
+                    } else {
+                        "自动同步"
+                    })
                     .checked(schedule.enabled)
                     .on_change(cx.listener(move |app, enabled: &bool, _, cx| {
                         let mut schedule = schedule;
                         schedule.enabled = *enabled;
-                        if app.workspace.set_auto_sync(index, schedule) {
-                            app.sync_due(cx);
+                        if app.workspace.set_schedule(index, schedule) {
+                            if !drive {
+                                app.sync_due(cx);
+                            } else if !*enabled
+                                && app
+                                    .interval_editor
+                                    .as_ref()
+                                    .is_some_and(|(i, _)| *i == index)
+                            {
+                                app.interval_editor = None;
+                            }
                         }
                         cx.notify();
                     })),
             )
-            .child(div().flex_1())
-            .child(
+            .child(div().flex_1());
+        let mut controls = v_flex().gap_1();
+        let show_interval = !drive || schedule.enabled;
+        let row = row.when(show_interval, |row| {
+            row.child(
                 div()
                     .text_color(cx.theme().muted_foreground)
                     .child("检查间隔"),
-            );
-        let mut controls = v_flex().gap_1();
-        if let Some((_, input)) = self.interval_editor.as_ref().filter(|(i, _)| *i == index) {
+            )
+        });
+        if !show_interval {
+            controls = controls.child(row);
+        } else if let Some((_, input)) = self.interval_editor.as_ref().filter(|(i, _)| *i == index)
+        {
             let error = schedule.with_minutes(&input.read(cx).value()).err();
             controls = controls
                 .child(
                     row.child(
                         Input::new(input)
                             .id(("sync-interval", index))
-                            .aria_label("自动同步间隔（分钟）")
+                            .aria_label("检查间隔（分钟）")
                             .small()
                             .w_20(),
                     )
@@ -129,7 +148,7 @@ impl MainApp {
                             .small()
                             .outline()
                             .label("修改")
-                            .accessibility_label("修改自动同步间隔")
+                            .accessibility_label("修改检查间隔")
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 app.edit_interval(index, window, cx)
                             })),
@@ -155,6 +174,8 @@ impl MainApp {
             .unwrap_or_else(|| path.trim_start_matches(r"\\?\").to_owned());
         let running = binding.progress.is_some();
         let label = match (running, binding.initial) {
+            (true, _) if binding.is_drive() => "正在检查…",
+            (false, _) if binding.is_drive() && binding.error.is_none() => "立即检查",
             (true, Some(Origin::Cloud)) => "正在拉取…",
             (true, Some(Origin::Local)) => "正在上传…",
             (true, None) => "正在同步…",
@@ -228,7 +249,9 @@ impl MainApp {
                     ),
             )
             .when_some(binding.progress.as_ref(), |panel, progress| {
-                let message = if progress.total == 0 {
+                let message = if binding.is_drive() && progress.total == 0 {
+                    "正在检查同步盘…".into()
+                } else if progress.total == 0 {
                     "正在扫描本地和云端目录…".into()
                 } else {
                     format!(
@@ -238,8 +261,12 @@ impl MainApp {
                 };
                 panel.child(div().truncate().text_color(cx.theme().blue).child(message))
             })
+            .when(binding.is_drive(), |panel| panel.child(
+                div().text_xs().text_color(cx.theme().muted_foreground)
+                    .child("同步盘 · 保存后自动上传，删除会双向同步。关闭定期检查后，启动时仍会检查云端，也可点击「立即检查」。")
+            ))
             .child(self.schedule_controls(index, binding, cx))
-            .when(!tasks, |panel| {
+            .when(!tasks && !binding.is_drive(), |panel| {
                 panel.child(
                     div()
                         .text_xs()

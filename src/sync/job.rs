@@ -28,16 +28,36 @@ pub fn progress_channel() -> (
 pub struct SyncJob {
     binding: Binding,
     storage: Storage,
+    local_check_only: bool,
 }
 
 impl SyncJob {
     pub fn run(mut self, report: impl FnMut(usize, usize, &str)) -> Binding {
+        // A directory notification may come from our own journal or a
+        // hydration. Don't list S3 or reset the timer on a clean local scan.
+        #[cfg(windows)]
+        if self.local_check_only && self.binding.drive_unchanged(&self.storage) {
+            self.binding.progress = None;
+            return self.binding;
+        }
         self.binding.sync_with_progress(&self.storage, report);
         self.binding
     }
 }
 
 impl Workspace {
+    pub fn begin_drive_check(&mut self, index: usize) -> Option<SyncJob> {
+        let binding = self.entries.get(index)?.binding.as_ref()?;
+        let now = Instant::now();
+        if !binding.drive_due(now) {
+            return None;
+        }
+        let local_check_only = binding.local_check_only(now);
+        let mut job = self.begin_sync(index)?;
+        job.local_check_only = local_check_only;
+        Some(job)
+    }
+
     pub fn begin_sync(&mut self, index: usize) -> Option<SyncJob> {
         let binding = self.entries.get(index)?.binding.as_ref()?;
         if binding.progress.is_some() {
@@ -52,6 +72,7 @@ impl Workspace {
         Some(SyncJob {
             binding: binding.start_job(),
             storage: profile,
+            local_check_only: false,
         })
     }
 
@@ -120,6 +141,10 @@ impl Binding {
         let mut current = None;
         let mut changed = false;
         let result = self.load_snapshot().and_then(|_| {
+            #[cfg(windows)]
+            if let Some(id) = self.drive_id {
+                self.connect_drive(storage, id)?;
+            }
             let result = run(storage, async |op| {
                 self.transfer(&op, &mut current, &recycle, &mut report, &mut changed)
                     .await
@@ -132,7 +157,8 @@ impl Binding {
         });
         self.progress = None;
         self.last_attempt = Some(Instant::now());
-        self.retryable = result == Err(NETWORK);
+        self.retryable =
+            result == Err(NETWORK) || (self.is_drive() && result == Err(super::DRIVE_BUSY));
         self.error = result.err().map(|error| match current {
             Some(key) => format!("{error} · {key}"),
             None => error.to_owned(),

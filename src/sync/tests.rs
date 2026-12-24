@@ -57,15 +57,22 @@ fn server(responses: Vec<(&'static str, String)>) -> (Storage, mpsc::Receiver<St
             reader.read_exact(&mut bytes).unwrap();
             assert!(headers.contains("AWS4-HMAC-SHA256 Credential=example-id/"));
             assert!(!headers.contains("example-secret"));
+            let is_head = headers.starts_with("HEAD ");
             tx.send(format!("{headers}\r\n{}", String::from_utf8_lossy(&bytes)))
                 .unwrap();
-            write!(socket,"HTTP/1.1 {status}\r\nETag: \"new\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            write!(socket,"HTTP/1.1 {status}\r\nETag: \"new\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
+            if !is_head {
+                socket.write_all(body.as_bytes()).unwrap();
+            }
         }
     });
     (storage, rx)
 }
 
 const OK: &str = "200 OK";
+
+#[cfg(windows)]
+mod drive_tests;
 const AUTOMATIC: SyncSchedule = SyncSchedule {
     enabled: true,
     ..SyncSchedule::NEW
@@ -112,8 +119,8 @@ fn auto_sync_schedules_projects_and_libraries_and_reopens_settings() {
         workspace.add_entry(kind, name, "", Some(binding)).unwrap();
     }
     assert!(workspace.next_auto_sync(Instant::now()).is_none());
-    assert!(workspace.set_auto_sync(first, AUTOMATIC));
-    assert!(workspace.set_auto_sync(first + 1, AUTOMATIC));
+    assert!(workspace.set_schedule(first, AUTOMATIC));
+    assert!(workspace.set_schedule(first + 1, AUTOMATIC));
     let run_next = |workspace: &mut Workspace, now, expected_index, file| {
         let index = workspace.next_auto_sync(now).unwrap();
         assert_eq!(index, expected_index);
@@ -151,7 +158,7 @@ fn auto_sync_schedules_projects_and_libraries_and_reopens_settings() {
         "draft.txt",
     );
     let mut schedule = SyncSchedule::NEW.with_minutes("17").unwrap();
-    assert!(workspace.set_auto_sync(first, schedule));
+    assert!(workspace.set_schedule(first, schedule));
     let mut reopened = Workspace::load(Some(path));
     assert_eq!(
         reopened.entries[first].binding.as_ref().unwrap().schedule,
@@ -173,7 +180,7 @@ fn auto_sync_schedules_projects_and_libraries_and_reopens_settings() {
     assert_eq!(fs::read(library.path().join("ref.txt")).unwrap(), b"two");
     assert!(reopened.next_auto_sync(Instant::now()).is_none());
     schedule.enabled = true;
-    assert!(reopened.set_auto_sync(first, schedule));
+    assert!(reopened.set_schedule(first, schedule));
     assert_eq!(reopened.next_auto_sync(Instant::now()), Some(first));
     let calls: Vec<_> = rx.try_iter().collect();
     assert_eq!(calls.len(), 11);
@@ -198,7 +205,7 @@ fn failed_schedule_save_rolls_back_during_a_job() {
     // A directory at the target path prevents atomic replacement on all platforms.
     fs::rename(&path, config.path().join("saved.json")).unwrap();
     fs::create_dir(&path).unwrap();
-    assert!(!workspace.set_auto_sync(index, AUTOMATIC));
+    assert!(!workspace.set_schedule(index, AUTOMATIC));
     let binding = workspace.entries[index].binding.as_ref().unwrap();
     assert_eq!(binding.schedule, SyncSchedule::NEW);
     assert!(binding.settings_error.is_some());
@@ -212,7 +219,7 @@ fn failed_schedule_save_rolls_back_during_a_job() {
         workspace.next_auto_sync(Instant::now() + AUTOMATIC.interval()),
         None
     );
-    assert!(workspace.set_auto_sync(index, AUTOMATIC));
+    assert!(workspace.set_schedule(index, AUTOMATIC));
     assert!(
         workspace.entries[index]
             .binding
@@ -237,10 +244,10 @@ fn interval_changes_during_transfer_apply_to_the_next_run() {
     workspace
         .add_entry(Kind::Project, "docs", "", Some(binding))
         .unwrap();
-    assert!(workspace.set_auto_sync(index, AUTOMATIC));
+    assert!(workspace.set_schedule(index, AUTOMATIC));
     let job = workspace.begin_sync(index).unwrap();
     let mut schedule = SyncSchedule::NEW.with_minutes("13").unwrap();
-    assert!(workspace.set_auto_sync(index, schedule));
+    assert!(workspace.set_schedule(index, schedule));
     assert!(workspace.syncing());
     let result = job.run(|_, _, _| {});
     assert_eq!(result.error, None);
@@ -254,10 +261,10 @@ fn interval_changes_during_transfer_apply_to_the_next_run() {
         schedule
     );
     schedule.enabled = true;
-    assert!(workspace.set_auto_sync(index, schedule));
+    assert!(workspace.set_schedule(index, schedule));
     assert_eq!(workspace.next_auto_sync(due - Duration::from_secs(1)), None);
     assert_eq!(workspace.next_auto_sync(due), Some(index));
-    assert!(workspace.set_auto_sync(index, schedule.with_minutes("2").unwrap()));
+    assert!(workspace.set_schedule(index, schedule.with_minutes("2").unwrap()));
     assert_eq!(
         workspace.next_auto_sync(last + Duration::from_secs(120)),
         Some(index)
@@ -323,7 +330,7 @@ fn interrupted_library_upload_resumes_from_the_last_saved_file() {
         .add_entry(Kind::Library, "docs", "", Some(binding))
         .unwrap();
     let index = workspace.entries.len() - 1;
-    assert!(workspace.set_auto_sync(index, AUTOMATIC));
+    assert!(workspace.set_schedule(index, AUTOMATIC));
     let job = workspace.begin_sync(index).unwrap();
     let mut progress = Vec::new();
     let result = job.run(|n, total, key| {

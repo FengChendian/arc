@@ -47,6 +47,13 @@ pub(super) fn is_link(meta: &fs::Metadata) -> bool {
 }
 
 pub fn local_files(base: &Path) -> Result<BTreeSet<String>> {
+    scan(base, |_| Ok(false))
+}
+
+pub(super) fn scan(
+    base: &Path,
+    allow_file: impl Fn(&Path) -> Result<bool>,
+) -> Result<BTreeSet<String>> {
     let mut pending = vec![String::new()];
     let mut files = BTreeSet::new();
     while let Some(dir) = pending.pop() {
@@ -54,7 +61,9 @@ pub fn local_files(base: &Path) -> Result<BTreeSet<String>> {
             let item = item.map_err(|_| LOCAL)?;
             let name = item.file_name().into_string().map_err(|_| UNSAFE)?;
             let meta = fs::symlink_metadata(item.path()).map_err(|_| LOCAL)?;
-            if !valid_component(&name) || is_link(&meta) {
+            if !valid_component(&name)
+                || (is_link(&meta) && !(meta.is_file() && allow_file(&item.path())?))
+            {
                 return Err(UNSAFE);
             }
             if dir.is_empty() && super::snapshot::reserved(&name) {
@@ -76,7 +85,10 @@ pub fn local_files(base: &Path) -> Result<BTreeSet<String>> {
 }
 
 pub fn hash(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path).map_err(|_| LOCAL)?;
+    hash_reader(fs::File::open(path).map_err(|_| LOCAL)?)
+}
+
+pub(super) fn hash_reader(mut file: impl Read) -> Result<String> {
     let mut digest = Sha256::new();
     let mut buf = [0; 65536];
     loop {
