@@ -41,6 +41,7 @@ struct CreateForm {
     description: Entity<InputState>,
     local: Entity<InputState>,
     prefix: Entity<InputState>,
+    excludes: Entity<InputState>,
     busy: bool,
     error: Option<&'static str>,
 }
@@ -86,6 +87,7 @@ impl CreateForm {
             }),
             description: input("选填"),
             local: input("选择或输入本地文件夹路径"),
+            excludes: input("选填，如 *.tmp; target; logs/**"),
             prefix: input("留空时使用上方名称"),
             interval: input("1–1440"),
         };
@@ -133,7 +135,7 @@ impl CreateForm {
                 form.loading = false;
                 match result {
                     Ok(names) => form.folders = names,
-                    Err(err) => form.listing_error = Some(err),
+                    Err(err) => form.listing_error = Some(err.message()),
                 }
                 cx.notify();
             });
@@ -213,6 +215,8 @@ impl CreateForm {
                 }
             }
         };
+        let excludes = self.excludes.read(cx).value().trim().to_owned();
+        Binding::validate_excludes(&excludes).map_err(sync::SyncError::message)?;
         workspace.validate_directory(&profile, &directory)?;
         let reserved = workspace.reserved_paths();
         self.error = None;
@@ -220,19 +224,21 @@ impl CreateForm {
         cx.notify();
         window.refresh();
         let task = cx.background_executor().spawn(async move {
-            let binding = Binding::prepare(&profile, origin, &directory, &local, &reserved)?;
+            let binding = Binding::prepare_filtered(
+                &profile, origin, &directory, &local, &reserved, excludes,
+            )?;
             let binding = if drive {
                 binding.into_drive()?
             } else {
                 binding
             };
-            Ok(binding.with_schedule(schedule))
+            Ok::<_, sync::SyncError>(binding.with_schedule(schedule))
         });
         cx.spawn_in(window, async move |form, cx| {
             let result = task.await;
             _ = form.update_in(cx, |form, window, cx| {
                 form.busy = false;
-                let saved = result.and_then(|binding| {
+                let saved = result.map_err(|e| e.message()).and_then(|binding| {
                     app.update(cx, |app, cx| {
                         app.workspace
                             .add_entry(form.kind, &name, &description, Some(binding))?;
@@ -378,7 +384,7 @@ impl Render for CreateForm {
         let first_sync = if cloud {
             "首次仅拉取所选目录。"
         } else {
-            "首次上传源目录内所有文件（含隐藏文件，排除 .arcsync）。"
+            "首次上传源目录内所有文件（含隐藏文件，排除 .arcsync 和自定义规则匹配项）。"
         };
         let (enabled, interval) = self.schedule_fields();
         let hint = if self.drive {
@@ -492,6 +498,14 @@ impl Render for CreateForm {
                                     cx.listener(|form, _, window, cx| form.browse(window, cx)),
                                 ),
                         ),
+                ),
+            )
+            .child(
+                field("排除规则（用分号分隔）".into()).child(
+                    Input::new(&self.excludes)
+                        .id("new-excludes")
+                        .aria_label("排除规则")
+                        .disabled(busy),
                 ),
             )
             .child(

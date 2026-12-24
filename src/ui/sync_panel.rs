@@ -3,7 +3,7 @@ use crate::sync::{Binding, Origin};
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme, Disableable, Icon, Sizable,
+        ActiveTheme, Disableable, Icon, Sizable, WindowExt,
         button::{Button, ButtonVariants},
         h_flex,
         input::{Input, InputEvent, InputState},
@@ -174,6 +174,9 @@ impl MainApp {
             .unwrap_or_else(|| path.trim_start_matches(r"\\?\").to_owned());
         let running = binding.progress.is_some();
         let label = match (running, binding.initial) {
+            (true, _) if binding.detaching() => "正在解绑…",
+            (true, _) if binding.stopping() => "正在停止…",
+            (false, _) if binding.paused => "继续同步",
             (true, _) if binding.is_drive() => "正在检查…",
             (false, _) if binding.is_drive() && binding.error.is_none() => "立即检查",
             (true, Some(Origin::Cloud)) => "正在拉取…",
@@ -248,6 +251,7 @@ impl MainApp {
                             .on_click(cx.listener(move |app, _, _, cx| app.sync_entry(index, cx))),
                     ),
             )
+            .child(self.sync_actions(index,binding,cx))
             .when_some(binding.progress.as_ref(), |panel, progress| {
                 let message = if binding.is_drive() && progress.total == 0 {
                     "正在检查同步盘…".into()
@@ -260,8 +264,12 @@ impl MainApp {
                     )
                 };
                 panel.child(div().truncate().text_color(cx.theme().blue).child(message))
+                .when_some(binding.transfer_stats(),|panel,(done,total,bps,seconds)|{
+                    panel.child(div().text_xs().child(format!("当前文件 {:.2} / {:.2} MiB  ·  {:.2} MiB/s  ·  预计剩余 {seconds} 秒",done as f64/1048576.,total as f64/1048576.,bps as f64/1048576.)))
+                })
             })
-            .when(binding.is_drive(), |panel| panel.child(
+            .when(binding.paused && !running,|panel|panel.child("自动任务已暂停，点击「继续同步」恢复。"))
+            .when(binding.is_drive() && !binding.paused, |panel| panel.child(
                 div().text_xs().text_color(cx.theme().muted_foreground)
                     .child("同步盘 · 保存后自动上传，删除会双向同步。关闭定期检查后，启动时仍会检查云端，也可点击「立即检查」。")
             ))
@@ -275,7 +283,7 @@ impl MainApp {
                 )
             })
             .when_some(binding.error.clone(), |panel, error| {
-                let error = if binding.will_retry() {
+                let error = if binding.paused {error} else if binding.will_retry() {
                     format!("{error}（稍后自动重试）")
                 } else if binding.schedule.enabled {
                     format!("{error}（自动同步已暂停，请处理后重试）")
@@ -284,5 +292,196 @@ impl MainApp {
                 };
                 panel.child(div().text_color(cx.theme().danger).child(error))
             })
+    }
+}
+
+impl MainApp {
+    fn sync_actions(&self, index: usize, binding: &Binding, cx: &Context<Self>) -> Div {
+        if binding.progress.is_some() {
+            let mut row = h_flex().gap_2();
+            if !binding.detaching() {
+                for (cancel, id, label) in [
+                    (false, "pause-job", "暂停"),
+                    (true, "cancel-job", "取消本次"),
+                ] {
+                    row = row.child(
+                        Button::new((id, index))
+                            .small()
+                            .outline()
+                            .label(label)
+                            .disabled(binding.stopping())
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                if let Some(b) = &app.workspace.entries[index].binding {
+                                    b.stop(cancel)
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                row = row.child(
+                    div()
+                        .text_xs()
+                        .child("暂停保留断点，取消会放弃当前分片任务。已完成的操作会保留。"),
+                );
+            }
+            return row;
+        }
+        let mut actions = v_flex().gap_2();
+        if let Some((key, local, cloud)) = binding.conflict() {
+            let mut row = h_flex().gap_2();
+            for (side, id, label, enabled) in [
+                (
+                    Origin::Local,
+                    "keep-local",
+                    if cloud {
+                        "用本地覆盖云端"
+                    } else {
+                        "恢复云端副本"
+                    },
+                    local,
+                ),
+                (
+                    Origin::Cloud,
+                    "keep-cloud",
+                    if local {
+                        "用云端覆盖本地"
+                    } else {
+                        "恢复本地副本"
+                    },
+                    cloud,
+                ),
+            ] {
+                if enabled {
+                    row = row.child(
+                        Button::new((id, index))
+                            .small()
+                            .outline()
+                            .label(label)
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.review_sync(index, Some(side), cx)
+                            })),
+                    );
+                }
+            }
+            actions = actions
+                .child(div().child(format!("冲突文件 · {key}")))
+                .child(row)
+        }
+        if let Some(deletes) = binding.deletion_list() {
+            let count = deletes.len();
+            let list = v_flex()
+                .id(("delete-list", index))
+                .max_h(px(160.))
+                .overflow_y_scroll()
+                .children(deletes.iter().map(|(key, side, _)| {
+                    let location = if *side == Origin::Cloud {
+                        "云端"
+                    } else {
+                        "本地"
+                    };
+                    div()
+                        .flex_shrink_0()
+                        .child(format!("删除{location} · {key}"))
+                }));
+            actions = actions.child(list).child(
+                h_flex().child(
+                    Button::new(("approve-deletes", index))
+                        .small()
+                        .outline()
+                        .label(format!("确认删除以上 {count} 项"))
+                        .on_click(
+                            cx.listener(move |app, _, _, cx| app.review_sync(index, None, cx)),
+                        ),
+                ),
+            );
+        }
+        actions.child(
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new(("exclusions", index))
+                        .small()
+                        .ghost()
+                        .label("排除规则")
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.edit_excludes(index, window, cx)
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .child(binding.excludes.clone()),
+                )
+                .child(
+                    Button::new(("detach", index))
+                        .small()
+                        .ghost()
+                        .label("解除绑定")
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.confirm_detach(index, window, cx)
+                        })),
+                ),
+        )
+    }
+
+    fn review_sync(&mut self, index: usize, side: Option<Origin>, cx: &mut Context<Self>) {
+        if self.workspace.entries[index]
+            .binding
+            .as_mut()
+            .is_some_and(|b| b.approve(side))
+        {
+            self.sync_entry(index, cx)
+        }
+    }
+
+    fn edit_excludes(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(b) = &self.workspace.entries[index].binding else {
+            return;
+        };
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(b.excludes.clone())
+                .placeholder("*.tmp; target; logs/**")
+        });
+        let owner = cx.weak_entity();
+        let message = std::rc::Rc::new(std::cell::Cell::new(None::<&'static str>));
+        window.open_alert_dialog(cx,move |dialog,_,_|{
+            let owner=owner.clone();
+            let field=input.clone();
+            let error=message.clone();
+            dialog.centered().confirm().title("排除规则")
+                .child("用分号分隔。文件名或目录名匹配所有层级，路径从项目根目录开始。排除项保留两端现有内容，下次同步生效。")
+                .child(Input::new(&input).aria_label("排除规则"))
+                .when_some(message.get(),|dialog,text|dialog.child(text))
+                .on_ok(move |_,window,cx|{
+                    let text=field.read(cx).value().trim().to_owned();
+                    let result=owner.update(cx,|app,cx|{
+                        let saved=app.workspace.set_excludes(index,text);
+                        cx.notify();saved
+                    });
+                    if let Ok(Err(e))=result{
+                        error.set(Some(e.message()));window.refresh();false
+                    }else{true}
+                })
+        });
+    }
+    fn confirm_detach(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = cx.weak_entity();
+        let title = format!("解除「{}」的同步绑定？", self.workspace.entries[index].name);
+        window.open_alert_dialog(cx,move |dialog,_,_|{
+            let owner=owner.clone();
+            dialog.centered().confirm().title(title.clone())
+                .child("保留项目和两端文件，停止后续同步。同步盘会先下载所有占位文件再注销，请确保有足够的本地空间。")
+                .on_ok(move |_,_,cx|{
+                    _=owner.update(cx,|app,cx|{
+                        let job=app.workspace.begin_detach(index);
+                        app.run_job(index,job,cx);
+                    });
+                    true
+                })
+        });
     }
 }

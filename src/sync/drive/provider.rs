@@ -88,7 +88,7 @@ impl Binding {
             let bytes =
                 unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), size_of_val(&buf)) };
             if info.SyncRootIdentityLength != 16 || &bytes[start..start + 16] != identity {
-                return Err("此文件夹已属于其他同步盘，请选择独立的空文件夹");
+                return Err("此文件夹已属于其他同步盘，请选择独立的空文件夹".into());
             }
         } else {
             let registration = CF_SYNC_REGISTRATION {
@@ -121,7 +121,7 @@ impl Binding {
                         CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT,
                     )
                 },
-                "无法注册同步盘，请检查本机 NTFS 目录、Windows 云文件服务和其他同步盘",
+                "无法注册同步盘，请检查本机 NTFS 目录、Windows 云文件服务和其他同步盘".into(),
             )?;
         }
         let source = Arc::new(Source {
@@ -152,7 +152,10 @@ impl Binding {
         };
         if hr < 0 {
             SOURCES.lock().unwrap().remove(&cookie);
-            return check(hr, "无法连接同步盘，请检查是否已在其他 Arc 进程中打开");
+            return check(
+                hr,
+                "无法连接同步盘，请检查是否已在其他 Arc 进程中打开".into(),
+            );
         }
         let watch = unsafe {
             FindFirstChangeNotificationW(
@@ -267,7 +270,7 @@ unsafe extern "system" fn fetch(
                     part = &part[n..];
                     let next = position + buffer.len() as i64;
                     if next > end {
-                        return Err(NETWORK);
+                        return Err(SyncError::Network);
                     }
                     if buffer.len() == BLOCK || next == end {
                         transfer(&op, position, buffer.len() as i64, Some(&buffer))?;
@@ -277,7 +280,7 @@ unsafe extern "system" fn fetch(
                 }
             }
             if position != end {
-                return Err(NETWORK);
+                return Err(SyncError::Network);
             }
             Ok(())
         })
@@ -311,4 +314,71 @@ fn transfer(op: &CF_OPERATION_INFO, offset: i64, length: i64, data: Option<&[u8]
         },
     };
     check(unsafe { CfExecute(op, &mut params) }, LOCAL)
+}
+
+impl Binding {
+    pub(in crate::sync) fn release_drive(
+        &mut self,
+        storage: &Storage,
+        id: Uuid,
+        mut report: impl FnMut(usize, usize, &str),
+    ) -> Result<()> {
+        // Re-open by ID, never unregister a different provider's root.
+        self.connection.take();
+        self.connect_drive(storage, id)?;
+        let files = local::scan(&self.local, placeholder)?;
+        for (index, key) in files.iter().enumerate() {
+            report(index, files.len(), key);
+            let path = self.local.join(key);
+            if !placeholder(&path)? {
+                continue;
+            }
+            let handle = attributes(&path)?;
+            if handle.metadata().map_err(|_| LOCAL)?.len() > 0 {
+                check(
+                    unsafe {
+                        CfHydratePlaceholder(
+                            handle.as_raw_handle(),
+                            0,
+                            -1,
+                            CF_HYDRATE_FLAG_NONE,
+                            null_mut(),
+                        )
+                    },
+                    "解绑前下载失败，已保留绑定".into(),
+                )?;
+            }
+            if state(&handle)? & CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK != 0 {
+                return Err(DRIVE_BUSY);
+            }
+        }
+        // All data is available locally before converting the first file.
+        for key in files {
+            let path = self.local.join(key);
+            if !placeholder(&path)? {
+                continue;
+            }
+            let mut handle = null_mut();
+            check(
+                unsafe {
+                    CfOpenFileWithOplock(
+                        wide(&path).as_ptr(),
+                        CF_OPEN_FILE_FLAG_EXCLUSIVE | CF_OPEN_FILE_FLAG_WRITE_ACCESS,
+                        &mut handle,
+                    )
+                },
+                DRIVE_BUSY,
+            )?;
+            let handle = Exclusive(handle);
+            check(
+                unsafe { CfRevertPlaceholder(handle.0, CF_REVERT_FLAG_NONE, null_mut()) },
+                DRIVE_BUSY,
+            )?;
+        }
+        self.connection.take();
+        check(
+            unsafe { CfUnregisterSyncRoot(wide(&self.local).as_ptr()) },
+            "无法注销同步盘，请关闭占用的文件后重试".into(),
+        )
+    }
 }

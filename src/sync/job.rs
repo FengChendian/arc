@@ -1,7 +1,79 @@
-use super::{Binding, NETWORK, RECYCLE, Result, run};
+use super::{Binding, RECYCLE, Result, Status, SyncError, run};
 use crate::{cloud::Storage, workspace::Workspace};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU8, Ordering},
+};
 use std::{path::Path, time::Instant};
 use tokio::sync::watch;
+#[derive(Default)]
+pub(super) struct Control {
+    stop: AtomicU8,
+    pub rows: Mutex<Option<Vec<super::SyncFile>>>,
+    meter: Mutex<Option<Meter>>,
+}
+struct Meter {
+    start: Instant,
+    total: u64,
+    offset: u64,
+    moved: u64,
+}
+impl Control {
+    pub fn check(&self) -> Result<()> {
+        match self.stop.load(Ordering::Acquire) {
+            1 => Err(SyncError::Paused),
+            2 => Err(SyncError::Cancelled),
+            _ => Ok(()),
+        }
+    }
+    pub fn start(&self, total: u64, offset: u64) {
+        *self.meter.lock().unwrap() = Some(Meter {
+            start: Instant::now(),
+            total,
+            offset,
+            moved: 0,
+        });
+    }
+    pub fn advance(&self, bytes: u64) {
+        if let Some(m) = self.meter.lock().unwrap().as_mut() {
+            m.moved += bytes
+        }
+    }
+    pub fn reset(&self) {
+        *self.meter.lock().unwrap() = None;
+    }
+}
+
+impl Binding {
+    pub fn stop(&self, cancel: bool) {
+        if self.progress.is_some() && !self.detach {
+            self.control
+                .stop
+                .store(if cancel { 2 } else { 1 }, Ordering::Release)
+        }
+    }
+    pub fn stopping(&self) -> bool {
+        self.progress.is_some() && self.control.check().is_err()
+    }
+    pub fn detaching(&self) -> bool {
+        self.detach
+    }
+    pub fn transfer_stats(&self) -> Option<(u64, u64, u64, u64)> {
+        let guard = self.control.meter.lock().unwrap();
+        let m = guard.as_ref()?;
+        let speed = (m.moved as f64 / m.start.elapsed().as_secs_f64().max(0.001)) as u64;
+        if speed == 0 {
+            return None;
+        }
+        let done = m.offset + m.moved;
+        Some((
+            done,
+            m.total,
+            speed,
+            m.total.saturating_sub(done).div_ceil(speed),
+        ))
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct SyncProgress {
@@ -33,6 +105,16 @@ pub struct SyncJob {
 
 impl SyncJob {
     pub fn run(mut self, report: impl FnMut(usize, usize, &str)) -> Binding {
+        if self.binding.detach {
+            let result = self.binding.disconnect(&self.storage, report);
+            self.binding.progress = None;
+            if let Err(e) = result {
+                self.binding.detach = false;
+                self.binding.paused = true;
+                self.binding.fail(e.message());
+            }
+            return self.binding;
+        }
         // A directory notification may come from our own journal or a
         // hydration. Don't list S3 or reset the timer on a clean local scan.
         #[cfg(windows)]
@@ -58,6 +140,24 @@ impl Workspace {
         Some(job)
     }
 
+    pub fn begin_detach(&mut self, index: usize) -> Option<SyncJob> {
+        let b = self.entries.get(index)?.binding.as_ref()?;
+        if b.progress.is_some() {
+            return None;
+        }
+        let storage = self.profile(b.storage_id).cloned().unwrap_or_default();
+        let binding = self.entries[index].binding.as_mut()?;
+        binding.detach = true;
+        let worker = binding.start_job();
+        #[cfg(windows)]
+        binding.connection.take();
+        Some(SyncJob {
+            binding: worker,
+            storage,
+            local_check_only: false,
+        })
+    }
+
     pub fn begin_sync(&mut self, index: usize) -> Option<SyncJob> {
         let binding = self.entries.get(index)?.binding.as_ref()?;
         if binding.progress.is_some() {
@@ -77,17 +177,50 @@ impl Workspace {
     }
 
     pub fn update_sync_progress(&mut self, index: usize, progress: SyncProgress) {
-        if let Some(binding) = self.entries.get_mut(index).and_then(|e| e.binding.as_mut())
+        if let Some(entry) = self.entries.get_mut(index)
+            && let Some(binding) = &mut entry.binding
             && binding.progress.is_some()
         {
+            if let Some(rows) = binding.control.rows.lock().unwrap().take() {
+                entry.files = rows
+            }
+            if !progress.path.is_empty() && !binding.detach {
+                for (i, row) in entry.files.iter_mut().enumerate() {
+                    row.status = if i < progress.processed {
+                        Status::Done
+                    } else if row.path == progress.path {
+                        Status::Syncing
+                    } else {
+                        Status::Pending
+                    };
+                }
+            }
             binding.progress = Some(progress);
         }
     }
 
     pub fn finish_sync(&mut self, index: usize, mut result: Binding) {
+        if result.detach {
+            self.entries[index].binding = None;
+            if self.save().is_ok() {
+                self.entries[index].files.clear();
+                if let Ok(path) = result.snapshot_path(false) {
+                    let _ = std::fs::rename(
+                        &path,
+                        path.with_file_name(format!("versions-{}.json", uuid::Uuid::new_v4())),
+                    );
+                }
+                return;
+            }
+            result.detach = false;
+            result.paused = true;
+            result.fail("无法保存解绑设置，请重试");
+            self.entries[index].binding = Some(result);
+            return;
+        }
         let entry = &mut self.entries[index];
         let binding = entry.binding.as_mut().unwrap();
-        let initial_changed = binding.initial != result.initial;
+        let initial_changed = binding.initial != result.initial || binding.paused != result.paused;
         // The user can edit the next run while the current transfer is in flight.
         result.schedule = binding.schedule;
         result.settings_error = binding.settings_error;
@@ -105,6 +238,7 @@ impl Workspace {
 
 impl Binding {
     fn start_job(&mut self) -> Self {
+        self.control = Default::default();
         self.progress = Some(SyncProgress::default());
         self.error = None;
         // The file list stays visible while the worker owns the potentially large snapshot.
@@ -138,6 +272,9 @@ impl Binding {
         recycle: impl Fn(&Path) -> Result<()>,
         mut report: impl FnMut(usize, usize, &str),
     ) {
+        self.paused = false;
+        self.pending.clear();
+        self.decision = None;
         let mut current = None;
         let mut changed = false;
         let result = self.load_snapshot().and_then(|_| {
@@ -157,11 +294,39 @@ impl Binding {
         });
         self.progress = None;
         self.last_attempt = Some(Instant::now());
-        self.retryable =
-            result == Err(NETWORK) || (self.is_drive() && result == Err(super::DRIVE_BUSY));
-        self.error = result.err().map(|error| match current {
-            Some(key) => format!("{error} · {key}"),
-            None => error.to_owned(),
-        });
+        self.control.rows.lock().unwrap().take();
+        self.approved = None;
+        self.retryable = result.is_err_and(SyncError::retryable);
+        self.failures = if self.retryable {
+            self.failures.saturating_add(1)
+        } else {
+            0
+        };
+        self.paused = matches!(result, Err(SyncError::Paused | SyncError::Cancelled));
+        if let Some(key) = &current
+            && result.is_err()
+        {
+            let size = self.versions.get(key).map_or(0, |v| v.size);
+            self.pending
+                .entry(key.clone())
+                .or_insert((size, Status::Pending))
+                .1 = if self.paused {
+                Status::Paused
+            } else {
+                Status::Failed
+            };
+        }
+        if self.paused {
+            for (_, state) in self.pending.values_mut() {
+                *state = Status::Paused
+            }
+        }
+        self.error = result
+            .err()
+            .filter(|e| *e != SyncError::Paused)
+            .map(|error| match current {
+                Some(key) => format!("{error} · {key}"),
+                None => error.to_string(),
+            });
     }
 }

@@ -32,7 +32,7 @@ impl Workspace {
         for entry in &mut self.entries {
             if let Some(binding) = &mut entry.binding {
                 let legacy = binding.legacy.is_some();
-                binding.error = binding.load_snapshot().err().map(str::to_owned);
+                binding.error = binding.load_snapshot().err().map(|e| e.to_string());
                 migrated |= legacy && binding.error.is_none();
                 entry.files = binding.files();
             }
@@ -44,7 +44,7 @@ impl Workspace {
 }
 
 impl Binding {
-    fn snapshot_path(&self, create: bool) -> Result<PathBuf> {
+    pub(super) fn snapshot_path(&self, create: bool) -> Result<PathBuf> {
         if self.local.canonicalize().map_err(|_| LOCAL)? != self.local {
             return Err(UNSAFE);
         }
@@ -53,7 +53,7 @@ impl Binding {
             && let Err(e) = fs::create_dir(&dir)
             && e.kind() != io::ErrorKind::AlreadyExists
         {
-            return Err(WRITE);
+            return Err(WRITE.into());
         }
         let meta = fs::symlink_metadata(&dir).map_err(|_| READ)?;
         if !meta.is_dir() || is_link(&meta) {
@@ -64,7 +64,7 @@ impl Binding {
             Ok(meta) if meta.is_file() && !is_link(&meta) => Ok(path),
             Ok(_) => Err(UNSAFE),
             Err(e) if create && e.kind() == io::ErrorKind::NotFound => Ok(path),
-            Err(_) => Err(READ),
+            Err(_) => Err(READ.into()),
         }
     }
 
@@ -76,7 +76,7 @@ impl Binding {
                 let saved: Snapshot<BTreeMap<String, Version>> =
                     serde_json::from_reader(BufReader::new(file)).map_err(|_| READ)?;
                 if saved.storage_id != self.storage_id || saved.prefix != self.prefix {
-                    return Err("项目同步记录与当前云端绑定不匹配");
+                    return Err("项目同步记录与当前云端绑定不匹配".into());
                 }
                 self.initial = saved.initial;
                 self.versions = saved.versions;
@@ -88,7 +88,7 @@ impl Binding {
                 self.versions.retain(|key, _| !reserved(key));
                 self.write_snapshot(&path, true)?;
             }
-            Err(_) => return Err(READ),
+            Err(_) => return Err(READ.into()),
         }
         self.versions.retain(|key, _| !reserved(key));
         self.legacy = None;

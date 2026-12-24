@@ -46,20 +46,87 @@ pub(super) fn is_link(meta: &fs::Metadata) -> bool {
     meta.is_symlink()
 }
 
+pub(super) struct Rules(Vec<glob::Pattern>);
+impl Rules {
+    pub fn parse(text: &str) -> Result<Self> {
+        let mut patterns = Vec::new();
+        for value in text
+            .split([';', '；', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let pattern = value.trim_end_matches('/');
+            if pattern.is_empty()
+                || pattern.starts_with('/')
+                || pattern.contains('\\')
+                || pattern.split('/').any(|p| p == "..")
+            {
+                return Err("排除规则须使用相对路径和正斜杠".into());
+            }
+            patterns.push(glob::Pattern::new(pattern).map_err(|_| "排除规则格式错误")?);
+        }
+        Ok(Self(patterns))
+    }
+    pub fn excludes(&self, key: &str) -> bool {
+        let mut path = key.trim_end_matches('/');
+        let opts = glob::MatchOptions {
+            case_sensitive: !cfg!(windows),
+            require_literal_separator: true,
+            require_literal_leading_dot: false,
+        };
+        loop {
+            if self.0.iter().any(|p| {
+                p.matches_with(path, opts)
+                    || (!p.as_str().contains('/')
+                        && p.matches_with(path.rsplit('/').next().unwrap(), opts))
+            }) {
+                return true;
+            }
+            let Some((parent, _)) = path.rsplit_once('/') else {
+                return false;
+            };
+            path = parent;
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn local_files(base: &Path) -> Result<BTreeSet<String>> {
     scan(base, |_| Ok(false))
 }
-
+#[cfg(any(test, windows))]
 pub(super) fn scan(
     base: &Path,
     allow_file: impl Fn(&Path) -> Result<bool>,
 ) -> Result<BTreeSet<String>> {
+    walk(base, allow_file, &Rules(Vec::new()), &Default::default()).map(|t| t.files)
+}
+
+#[derive(Default)]
+pub(super) struct Tree {
+    pub files: BTreeSet<String>,
+    pub dirs: BTreeSet<String>,
+    pub empty: BTreeSet<String>,
+}
+pub(super) fn walk(
+    base: &Path,
+    allow_file: impl Fn(&Path) -> Result<bool>,
+    rules: &Rules,
+    control: &super::job::Control,
+) -> Result<Tree> {
+    let mut tree = Tree::default();
     let mut pending = vec![String::new()];
-    let mut files = BTreeSet::new();
     while let Some(dir) = pending.pop() {
+        let mut empty = true;
         for item in fs::read_dir(base.join(&dir)).map_err(|_| LOCAL)? {
+            control.check()?;
+            empty = false;
             let item = item.map_err(|_| LOCAL)?;
             let name = item.file_name().into_string().map_err(|_| UNSAFE)?;
+            let key = format!("{dir}{name}");
+            if !super::snapshot::reserved(&key) && rules.excludes(&key) {
+                continue;
+            }
             let meta = fs::symlink_metadata(item.path()).map_err(|_| LOCAL)?;
             if !valid_component(&name)
                 || (is_link(&meta) && !(meta.is_file() && allow_file(&item.path())?))
@@ -73,30 +140,40 @@ pub(super) fn scan(
                 continue;
             }
             if meta.is_dir() {
-                pending.push(format!("{dir}{name}/"));
+                tree.dirs.insert(format!("{key}/"));
+                pending.push(format!("{key}/"));
             } else if meta.is_file() {
-                files.insert(format!("{dir}{name}"));
+                tree.files.insert(key);
             } else {
                 return Err(UNSAFE);
             }
         }
+        if empty && !dir.is_empty() {
+            tree.empty.insert(dir);
+        }
     }
-    Ok(files)
+    Ok(tree)
 }
 
 pub fn hash(path: &Path) -> Result<String> {
-    hash_reader(fs::File::open(path).map_err(|_| LOCAL)?)
+    super::job::Control::default().digest(path)
 }
 
-pub(super) fn hash_reader(mut file: impl Read) -> Result<String> {
-    let mut digest = Sha256::new();
-    let mut buf = [0; 65536];
-    loop {
-        let n = file.read(&mut buf).map_err(|_| LOCAL)?;
-        if n == 0 {
-            break;
-        }
-        digest.update(&buf[..n]);
+impl super::job::Control {
+    pub fn digest(&self, path: &Path) -> Result<String> {
+        self.hash_reader(fs::File::open(path).map_err(|_| LOCAL)?)
     }
-    Ok(hex::encode(digest.finalize()))
+    pub fn hash_reader(&self, mut file: impl Read) -> Result<String> {
+        let mut digest = Sha256::new();
+        let mut buf = [0; 65536];
+        loop {
+            self.check()?;
+            let n = file.read(&mut buf).map_err(|_| LOCAL)?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buf[..n]);
+        }
+        Ok(hex::encode(digest.finalize()))
+    }
 }

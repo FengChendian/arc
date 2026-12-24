@@ -1,6 +1,7 @@
 //! Sample workspace data and the local sync simulator.
+use crate::demo_task::{SyncCommand, SyncTask};
 use crate::{
-    sync::{Status, SyncCommand, SyncFile, SyncTask},
+    sync::{Status, SyncFile},
     workspace::{Entry, Kind, Workspace},
 };
 

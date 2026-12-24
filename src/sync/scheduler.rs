@@ -7,6 +7,11 @@ pub const AUTO_SYNC_POLL_INTERVAL: Duration = Duration::from_secs(5);
 impl Binding {
     // Both modes persist the timer in SyncSchedule. On a drive it only
     // controls idle cloud checks, never startup, retries or local saves.
+    fn backoff_elapsed(&self, now: Instant) -> bool {
+        let delay = Duration::from_secs((15u64 << self.failures.saturating_sub(1).min(6)).min(900));
+        self.last_attempt
+            .is_none_or(|last| now.saturating_duration_since(last) >= delay)
+    }
     fn timer_due(&self, now: Instant) -> bool {
         self.schedule.enabled
             && self
@@ -15,14 +20,14 @@ impl Binding {
     }
 
     pub(super) fn drive_due(&self, now: Instant) -> bool {
-        if !self.is_drive() || self.progress.is_some() {
+        if self.paused || !self.is_drive() || self.progress.is_some() {
             return false;
         }
         if self.last_attempt.is_none() {
             return true;
         }
         if self.error.is_some() {
-            return self.retryable;
+            return self.retryable && self.backoff_elapsed(now);
         }
         #[cfg(windows)]
         if self.connection.as_ref().is_none_or(|c| c.modified()) {
@@ -39,10 +44,11 @@ impl Binding {
     }
 
     pub(super) fn auto_due(&self, now: Instant) -> bool {
-        !self.is_drive()
+        !self.paused
+            && !self.is_drive()
             && self.timer_due(now)
             && self.progress.is_none()
-            && (self.error.is_none() || self.retryable)
+            && (self.error.is_none() || (self.retryable && self.backoff_elapsed(now)))
     }
 
     pub fn will_retry(&self) -> bool {

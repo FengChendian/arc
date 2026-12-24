@@ -1,6 +1,8 @@
 mod cloud;
 #[cfg(feature = "demo")]
 mod demo;
+#[path = "demo/task.rs"]
+mod demo_task;
 mod sync;
 mod ui;
 mod workspace;

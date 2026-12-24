@@ -281,9 +281,13 @@ version = "0.1.0"
 dependencies = [
  "dirs 6.0.0",
  "futures-lite",
+ "glob",
  "gpui-kit",
  "hex",
+ "http",
  "opendal",
+ "quick-xml 0.42.0",
+ "reqsign",
  "serde",
  "serde_json",
  "sha2",
@@ -5899,6 +5903,7 @@ version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "973cb8c06065ae231a314dc288cc0db85eed2bc7ae65b51c85b7548a709a279e"
 dependencies = [
+ "reqsign-aws-v4",
  "reqsign-core",
  "reqsign-crypto-rustcrypto",
 ]

@@ -1,10 +1,11 @@
+use crate::demo_task::SyncTask;
 mod persistence;
 #[cfg(test)]
 mod tests;
 
 use crate::{
     cloud::Storage,
-    sync::{Binding, SyncFile, SyncTask},
+    sync::{Binding, SyncFile},
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -116,6 +117,12 @@ impl Workspace {
         binding: Option<Binding>,
     ) -> Result<(), &'static str> {
         self.validate_name(kind, name)?;
+        // Revalidate after asynchronous preparation: another entry may now own this prefix.
+        if let Some(binding) = &binding
+            && let Some(profile) = self.profile(binding.storage_id)
+        {
+            self.validate_directory(profile, binding.prefix.trim_end_matches('/'))?;
+        }
         self.entries.push(Entry {
             kind,
             name: name.trim().into(),

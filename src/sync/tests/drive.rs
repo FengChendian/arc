@@ -130,7 +130,7 @@ fn hydrate_on_read_then_upload_and_invalidate() {
     let path = dir.0.path().join("sub/a.txt");
     binding.sync(&storage);
     assert_eq!(binding.error, None);
-    assert!(drive::placeholder(&path).unwrap());
+    assert!(crate::sync::drive::placeholder(&path).unwrap());
     assert_eq!(fs::metadata(&path).unwrap().len(), 5);
     binding.connection.take();
     binding.sync(&storage);
@@ -223,7 +223,7 @@ fn replace_via_temporary_file_then_delete_and_recreate() {
     drop(temp.persist(&path).unwrap());
     binding.sync(&storage);
     assert_eq!(binding.error, None);
-    assert!(drive::placeholder(&path).unwrap());
+    assert!(crate::sync::drive::placeholder(&path).unwrap());
     let requests = rx.try_iter().collect::<Vec<_>>();
     assert!(requests.last().unwrap().contains("if-match: \"old\""));
     fs::remove_file(&path).unwrap();
@@ -232,7 +232,7 @@ fn replace_via_temporary_file_then_delete_and_recreate() {
     assert!(rx.try_iter().last().unwrap().starts_with("DELETE "));
     binding.sync(&storage);
     assert_eq!(binding.error, None);
-    assert!(drive::placeholder(&path).unwrap());
+    assert!(crate::sync::drive::placeholder(&path).unwrap());
 }
 
 #[test]
@@ -250,11 +250,17 @@ fn new_local_file_then_concurrent_remote_edit_is_not_overwritten() {
     fs::write(&path, b"first").unwrap();
     binding.sync(&storage);
     assert_eq!(binding.error, None);
-    assert!(drive::placeholder(&path).unwrap());
+    assert!(crate::sync::drive::placeholder(&path).unwrap());
     assert!(rx.try_iter().last().unwrap().contains("if-none-match: *"));
     fs::write(&path, b"second").unwrap();
     binding.sync(&storage);
-    assert!(binding.error.as_deref().unwrap().contains(CONFLICT));
+    assert!(
+        binding
+            .error
+            .as_deref()
+            .unwrap()
+            .contains(CONFLICT.message())
+    );
     assert_eq!(fs::read(&path).unwrap(), b"second");
     assert_eq!(rx.try_iter().count(), 1);
 }
@@ -359,4 +365,21 @@ fn failed_conditional_read_does_not_publish_bytes_and_can_retry() {
     binding.sync(&recovered);
     assert_eq!(binding.error, None);
     assert_eq!(fs::read(&path).unwrap(), b"hello");
+}
+
+#[test]
+#[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
+fn detach_hydrates_files_before_unregistering() {
+    let list = object("docs/a", "new", 5);
+    let (dir, storage, _rx, mut b) = setup(vec![
+        (OK, list.clone()),
+        (OK, list),
+        (OK, "hello".into()),
+        (OK, "hello".into()),
+    ]);
+    b.disconnect(&storage, |_, _, _| {}).unwrap();
+    let path = dir.0.path().join("a");
+    assert!(!crate::sync::drive::placeholder(&path).unwrap());
+    assert_eq!(fs::read(path).unwrap(), b"hello");
+    assert!(crate::sync::drive::validate_root(dir.0.path()).is_ok());
 }

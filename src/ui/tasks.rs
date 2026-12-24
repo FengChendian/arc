@@ -1,5 +1,6 @@
 use super::{MainApp, panel};
-use crate::sync::{self, Status, SyncCommand, SyncTask};
+use crate::demo_task::{SyncCommand, SyncTask};
+use crate::sync::{self, Status};
 use gpui_kit::{
     assets::IconName,
     component::{
@@ -53,7 +54,12 @@ impl MainApp {
         self.run_job(index, job, cx);
     }
 
-    fn run_job(&mut self, index: usize, job: Option<sync::SyncJob>, cx: &mut Context<Self>) {
+    pub(super) fn run_job(
+        &mut self,
+        index: usize,
+        job: Option<sync::SyncJob>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(job) = job else {
             cx.notify();
             return;
@@ -63,7 +69,7 @@ impl MainApp {
             .background_executor()
             .spawn(async move { job.run(report) });
         cx.spawn(async move |app, cx| {
-            while rx.changed().await.is_ok() {
+            while rx.has_changed().is_ok() {
                 // Coalesce fast scans without losing the current path of a slow transfer.
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
@@ -71,9 +77,14 @@ impl MainApp {
                 if rx.has_changed().is_err() {
                     break;
                 }
-                let progress = rx.borrow_and_update().clone();
+                let progress = rx
+                    .has_changed()
+                    .unwrap_or(false)
+                    .then(|| rx.borrow_and_update().clone());
                 _ = app.update(cx, |app, cx| {
-                    app.workspace.update_sync_progress(index, progress);
+                    if let Some(progress) = progress {
+                        app.workspace.update_sync_progress(index, progress);
+                    }
                     cx.notify();
                 });
             }

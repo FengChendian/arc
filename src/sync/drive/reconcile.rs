@@ -1,5 +1,4 @@
 use super::*;
-use std::io::Write;
 
 fn version(etag: &str, size: u64) -> Version {
     Version {
@@ -12,10 +11,10 @@ fn version(etag: &str, size: u64) -> Version {
 
 // Deny writes and replacement only while taking/verifying the snapshot.
 // Applications may continue editing the file while S3 receives that snapshot.
-fn stable(path: &Path, write: bool) -> Result<File> {
+fn stable(path: &Path) -> Result<File> {
     let file = File::options()
         .read(true)
-        .write(write)
+        .write(true)
         .share_mode(FILE_SHARE_READ)
         .open(path)
         .map_err(|_| DRIVE_BUSY)?;
@@ -24,31 +23,25 @@ fn stable(path: &Path, write: bool) -> Result<File> {
 }
 
 async fn push(
-    op: &Operator,
+    io: &Transfer<'_>,
     object: &str,
     key: &str,
     path: &Path,
     cloud: Option<&(String, u64)>,
     base: Option<&str>,
 ) -> Result<(Version, Result<()>)> {
-    let mut snapshot = tempfile::NamedTempFile::new().map_err(|_| LOCAL)?;
-    {
-        let mut source = stable(path, false)?;
-        std::io::copy(&mut source, &mut snapshot).map_err(|_| LOCAL)?;
-        snapshot.flush().map_err(|_| LOCAL)?;
-    }
     let tag = cloud.map(|c| c.0.as_str());
     let uploaded = if tag == base {
-        upload(op, object, snapshot.path(), base).await?
+        io.upload(object, path, base, None).await?
     } else {
         // Recover a completed PUT whose response or journal write was lost.
         // Never advance the base on the strength of a timestamp or size alone.
         let (tag, size) = cloud.ok_or(CONFLICT)?;
-        if snapshot.as_file().metadata().map_err(|_| LOCAL)?.len() != *size {
+        if fs::metadata(path).map_err(|_| LOCAL)?.len() != *size {
             return Err(CONFLICT);
         }
-        let digest = hash(snapshot.path())?;
-        if read_object(op, object, tag, *size, std::io::sink()).await? != digest {
+        let digest = io.control.digest(path)?;
+        if io.read_object(object, tag, *size, std::io::sink()).await? != digest {
             return Err(CONFLICT);
         }
         Version {
@@ -58,17 +51,11 @@ async fn push(
     };
     // Even if another save won the race, journal this PUT as the new base so
     // the next pass can send the newer bytes with the correct If-Match.
-    let marked = (|| {
-        let file = stable(path, true)?;
-        if local::hash_reader(&file)? != uploaded.digest {
-            return Err(DRIVE_BUSY);
-        }
-        mark_uploaded(&file, key, &uploaded.etag)
-    })();
+    let marked = mark_resolved(path, key, &uploaded);
     Ok((uploaded, marked))
 }
 
-fn remove_clean(
+pub(in crate::sync) fn remove_clean(
     path: &Path,
     key: &str,
     base: &str,
@@ -106,8 +93,6 @@ fn remove_clean(
     Ok(())
 }
 
-type Listings<'a> = (&'a BTreeSet<String>, &'a BTreeMap<String, (String, u64)>);
-
 impl Binding {
     pub(in crate::sync) fn drive_unchanged(&mut self, storage: &Storage) -> bool {
         let Some(id) = self.drive_id else {
@@ -120,10 +105,22 @@ impl Binding {
         {
             return false;
         }
-        let Ok(files) = local::scan(&self.local, placeholder) else {
+        let Ok(rules) = local::Rules::parse(&self.excludes) else {
             return false;
         };
-        files.len() == self.versions.len()
+        let Ok(tree) = local::walk(&self.local, placeholder, &rules, &self.control) else {
+            return false;
+        };
+        let files = tree.files;
+        if tree.empty.iter().any(|d| !self.versions.contains_key(d))
+            || self
+                .versions
+                .keys()
+                .any(|k| k.ends_with('/') && !tree.dirs.contains(k))
+        {
+            return false;
+        }
+        files.len() == self.versions.keys().filter(|k| !k.ends_with('/')).count()
             && files.iter().all(|key| {
                 let Some(version) = self.versions.get(key) else {
                     return false;
@@ -133,125 +130,75 @@ impl Binding {
             })
     }
 
-    pub(in crate::sync) async fn sync_drive(
-        &mut self,
-        op: &Operator,
-        (local, objects): Listings<'_>,
-        current: &mut Option<String>,
-        recycle: &impl Fn(&Path) -> Result<()>,
-        report: &mut impl FnMut(usize, usize, &str),
-        changed: &mut bool,
-    ) -> Result<()> {
-        let keys: BTreeSet<_> = local.iter().chain(objects.keys()).collect();
-        let mut seen = BTreeSet::new();
-        for &key in &keys {
-            if !seen.insert(key.to_lowercase()) {
-                return Err(UNSAFE);
-            }
+    pub(in crate::sync) async fn drive_file(
+        &self,
+        io: &Transfer<'_>,
+        key: &str,
+        exists: bool,
+        cloud: Option<&(String, u64)>,
+        previous: Option<&Version>,
+    ) -> Result<Option<(Version, Result<()>)>> {
+        let path = self.local.join(key);
+        let object = format!("{}{key}", self.prefix);
+        if !exists {
+            let (tag, size) = cloud.ok_or(CONFLICT)?;
+            create(&path, key, tag, *size)?;
+            return Ok(Some((version(tag, *size), Ok(()))));
         }
-        let mut deleted = Vec::new();
-        let mut failure = None;
-        for (index, &key) in keys.iter().enumerate() {
-            report(index, keys.len(), key);
-            *current = Some(key.clone());
-            let path = self.local.join(key);
-            let object = format!("{}{key}", self.prefix);
-            let previous = self.versions.get(key);
-            let cloud = objects.get(key);
-            let result = async {
-                if !local.contains(key) {
-                    let (tag, size) = cloud.ok_or(CONFLICT)?;
-                    if let Some(old) = previous {
-                        if tag != &old.etag {
-                            return Err(CONFLICT);
-                        }
-                        deleted.push(key);
-                        return Ok(None);
-                    }
-                    create(&path, key, tag, *size)?;
-                    return Ok(Some((version(tag, *size), Ok(()))));
-                }
-                let item = inspect(&attributes(&path)?)?;
-                let original = item.as_ref().filter(|p| p.identity.key == *key);
-                if let Some(p) = original.filter(|p| p.clean) {
-                    let Some((tag, size)) = cloud else {
-                        if previous.is_none_or(|v| v.etag != p.identity.etag) {
-                            return Err(CONFLICT);
-                        }
-                        deleted.push(key);
-                        return Ok(None);
-                    };
-                    if p.identity.etag != *tag {
-                        refresh(&path, key, tag, *size)?;
-                    }
-                    if previous.is_some_and(|v| v.etag == *tag && v.size == *size) {
-                        return Ok(None);
-                    }
-                    return Ok(Some((version(tag, *size), Ok(()))));
-                }
-                // A renamed placeholder keeps its source identity until the
-                // destination is committed. Hydrate it before removing the source.
-                if item.is_some() && original.is_none() {
-                    let handle = attributes(&path)?;
-                    check(
-                        unsafe {
-                            CfHydratePlaceholder(
-                                handle.as_raw_handle(),
-                                0,
-                                -1,
-                                CF_HYDRATE_FLAG_NONE,
-                                null_mut(),
-                            )
-                        },
-                        DRIVE_BUSY,
-                    )?;
-                }
-                let base = previous
-                    .filter(|v| !v.digest.is_empty())
-                    .map(|v| v.etag.as_str())
-                    .or_else(|| original.map(|p| p.identity.etag.as_str()))
-                    .or_else(|| previous.map(|v| v.etag.as_str()));
-                push(op, &object, key, &path, cloud, base).await.map(Some)
+        let item = inspect(&attributes(&path)?)?;
+        let original = item.as_ref().filter(|p| p.identity.key == *key);
+        if let Some(p) = original.filter(|p| p.clean) {
+            let (tag, size) = cloud.ok_or(CONFLICT)?;
+            if p.identity.etag != *tag {
+                refresh(&path, key, tag, *size)?;
             }
-            .await;
-            let error = match result {
-                Ok(Some((v, marked))) => {
-                    self.versions.insert(key.clone(), v);
-                    *changed = true;
-                    marked.err()
-                }
-                Ok(None) => None,
-                Err(e) => Some(e),
-            };
-            if let Some(e) = error {
-                failure.get_or_insert((key.clone(), e));
+            if previous.is_some_and(|v| v.etag == *tag && v.size == *size) {
+                return Ok(None);
             }
+            return Ok(Some((version(tag, *size), Ok(()))));
         }
-        if let Some((key, err)) = failure {
-            *current = Some(key);
-            return Err(err);
+        // A renamed placeholder keeps its source identity until the
+        // destination is committed. Hydrate it before removing the source.
+        if item.is_some() && original.is_none() {
+            let handle = attributes(&path)?;
+            check(
+                unsafe {
+                    CfHydratePlaceholder(
+                        handle.as_raw_handle(),
+                        0,
+                        -1,
+                        CF_HYDRATE_FLAG_NONE,
+                        null_mut(),
+                    )
+                },
+                DRIVE_BUSY,
+            )?;
         }
-        for key in deleted {
-            *current = Some(key.clone());
-            let path = self.local.join(key);
-            let old = &self.versions[key];
-            if local.contains(key) {
-                remove_clean(&path, key, &old.etag, recycle)?;
-            } else {
-                if path.try_exists().map_err(|_| LOCAL)? {
-                    return Err(DRIVE_BUSY);
-                }
-                op.delete_with(&format!("{}{key}", self.prefix))
-                    .if_match(&old.etag)
-                    .await
-                    .map_err(remote)?;
-            }
-            self.versions.remove(key);
-            *changed = true;
+        let base = previous
+            .filter(|v| !v.digest.is_empty())
+            .map(|v| v.etag.as_str())
+            .or_else(|| original.map(|p| p.identity.etag.as_str()))
+            .or_else(|| previous.map(|v| v.etag.as_str()));
+
+        if self.initial == Some(Origin::Cloud) && cloud.is_none() {
+            return Err(CONFLICT);
         }
-        let count = self.versions.len();
-        self.versions.retain(|key, _| keys.contains(key));
-        *changed |= self.initial.take().is_some() || self.versions.len() != count;
-        Ok(())
+        push(
+            io,
+            &object,
+            key,
+            &path,
+            cloud,
+            if self.initial.is_some() { None } else { base },
+        )
+        .await
+        .map(Some)
     }
+}
+pub(in crate::sync) fn mark_resolved(path: &Path, key: &str, v: &Version) -> Result<()> {
+    let f = stable(path)?;
+    if job::Control::default().hash_reader(&f)? != v.digest {
+        return Err(DRIVE_BUSY);
+    }
+    mark_uploaded(&f, key, &v.etag)
 }
