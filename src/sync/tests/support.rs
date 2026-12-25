@@ -43,6 +43,14 @@ pub(super) fn server(responses: Vec<(&'static str, String)>) -> (Storage, mpsc::
 }
 pub(super) fn server_with_hook(
     responses: Vec<(&'static str, String)>,
+    hook: impl FnMut(&str) + Send + 'static,
+) -> (Storage, mpsc::Receiver<String>) {
+    signed_server(responses, "AWS4-HMAC-SHA256", hook)
+}
+
+pub(super) fn signed_server(
+    responses: Vec<(&'static str, String)>,
+    algorithm: &'static str,
     mut hook: impl FnMut(&str) + Send + 'static,
 ) -> (Storage, mpsc::Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -79,7 +87,7 @@ pub(super) fn server_with_hook(
             }
             let mut bytes = vec![0; length];
             reader.read_exact(&mut bytes).unwrap();
-            assert!(headers.contains("AWS4-HMAC-SHA256 Credential=example-id/"));
+            assert!(headers.contains(&format!("{algorithm} Credential=example-id/")));
             assert!(!headers.contains("example-secret"));
             hook(&headers);
             let is_head = headers.starts_with("HEAD ");

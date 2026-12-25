@@ -5903,9 +5903,27 @@ version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "973cb8c06065ae231a314dc288cc0db85eed2bc7ae65b51c85b7548a709a279e"
 dependencies = [
+ "reqsign-aliyun-oss",
  "reqsign-aws-v4",
  "reqsign-core",
  "reqsign-crypto-rustcrypto",
+]
+
+[[package]]
+name = "reqsign-aliyun-oss"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "757ad86ae5e3787d5832f8b37d2a3388b1ca515c2697b601e4164701c2c930a2"
+dependencies = [
+ "anyhow",
+ "form_urlencoded",
+ "http",
+ "log",
+ "percent-encoding",
+ "reqsign-core",
+ "rust-ini",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

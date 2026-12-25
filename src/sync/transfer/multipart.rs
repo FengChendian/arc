@@ -25,9 +25,13 @@ struct Completed {
     tag: String,
 }
 
+enum UploadSigner<'a> {
+    S3(aws::DefaultSigner),
+    Oss(&'a oss::Client),
+}
 struct Client<'a> {
     op: &'a Session,
-    signer: aws::DefaultSigner,
+    signer: UploadSigner<'a>,
     url: String,
 }
 impl Client<'_> {
@@ -41,29 +45,43 @@ impl Client<'_> {
         let mut builder = Request::builder()
             .method(method)
             .uri(format!("{}?{query}", self.url))
-            .header("content-length", body.len())
-            .header("x-amz-content-sha256", fingerprint(&body));
-        if let Some(base) = condition {
-            builder = match base {
-                Some(tag) => builder.header("if-match", tag),
-                None => builder.header("if-none-match", "*"),
-            };
+            .header("content-length", body.len());
+        if condition.is_some() {
             builder = builder.header("content-type", "application/xml");
         }
-        let (mut parts, body) = builder
-            .body(Buffer::from(body))
-            .map_err(|_| UNSAFE)?
-            .into_parts();
-        self.signer
-            .sign(&mut parts, None)
-            .await
-            .map_err(|_| "无法签署分片请求")?;
+        let request = match &self.signer {
+            UploadSigner::Oss(oss) => {
+                if let Some(base) = condition {
+                    if base.is_some() {
+                        return Err(CONFLICT);
+                    }
+                    oss.check_versioning(self.op).await?;
+                    builder = builder.header("x-oss-forbid-overwrite", "true");
+                }
+                oss.signed(builder, body).await?
+            }
+            UploadSigner::S3(signer) => {
+                if let Some(base) = condition {
+                    builder = match base {
+                        Some(tag) => builder.header("if-match", tag),
+                        None => builder.header("if-none-match", "*"),
+                    };
+                }
+                let (mut parts, body) = builder
+                    .header("x-amz-content-sha256", fingerprint(&body))
+                    .body(Buffer::from(body))
+                    .map_err(|_| UNSAFE)?
+                    .into_parts();
+                signer
+                    .sign(&mut parts, None)
+                    .await
+                    .map_err(|_| "无法签署分片请求")?;
+                Request::from_parts(parts, body)
+            }
+        };
         let res = tokio::time::timeout(
             Duration::from_secs(120),
-            self.op
-                .context()
-                .http_transport()
-                .send(Request::from_parts(parts, body)),
+            self.op.context().http_transport().send(request),
         )
         .await
         .map_err(|_| SyncError::Network)?
@@ -94,25 +112,38 @@ impl Transfer<'_> {
         base: Option<&str>,
     ) -> Result<String> {
         let storage = &self.op.storage;
-        // Reuse OpenDAL's endpoint, bucket style and escaping. Never save a signed URL.
-        let url = self
-            .op
-            .presign_write(key, Duration::from_secs(60))
-            .await
-            .map_err(remote)?
-            .uri()
-            .to_string();
-        let client = Client {
-            op: self.op,
-            url: url.split_once('?').ok_or(UNSAFE)?.0.to_owned(),
-            signer: Signer::new(
+        let (url, signer) = if let Some(oss) = &self.op.oss {
+            // Avoid sending a whole file to a bucket that cannot commit it safely.
+            // Check again at completion because uploads may span multiple runs.
+            oss.check_versioning(self.op).await?;
+            self.control.check()?;
+            (oss.url(key), UploadSigner::Oss(oss))
+        } else {
+            // Reuse OpenDAL's endpoint, bucket style and escaping. Never save a signed URL.
+            let url = self
+                .op
+                .presign_write(key, Duration::from_secs(60))
+                .await
+                .map_err(remote)?
+                .uri()
+                .to_string();
+            let signer = Signer::new(
                 Context::new().with_crypto(reqsign::RustCryptoProvider),
                 aws::StaticCredentialProvider::new(
                     &storage.access_key_id,
                     &storage.access_key_secret,
                 ),
                 aws::RequestSigner::new("s3", &storage.region),
-            ),
+            );
+            (
+                url.split_once('?').ok_or(UNSAFE)?.0.to_owned(),
+                UploadSigner::S3(signer),
+            )
+        };
+        let client = Client {
+            op: self.op,
+            url,
+            signer,
         };
         let path = self
             .cache

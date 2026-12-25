@@ -31,6 +31,7 @@ use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter};
 pub(super) struct Session {
     operator: Operator,
     pub storage: Storage,
+    pub oss: Option<oss::Client>,
 }
 impl std::ops::Deref for Session {
     type Target = Operator;
@@ -43,19 +44,23 @@ impl Session {
         let op = cloud::operator(&storage).map_err(remote)?;
         let ctx = op
             .context()
-            .with_http_transport(HttpTransporter::new(CheckedLists {
+            .with_http_transport(HttpTransporter::new(CheckedTransport {
                 inner: op.context().http_transport().clone(),
                 bucket: storage.bucket.clone(),
                 seen_tokens: Default::default(),
             }));
         Ok(Self {
             operator: op.with_context(ctx),
+            oss: oss::Client::for_storage(&storage)?,
             storage,
         })
     }
     // Operator::create_dir writes unconditionally and write_with rejects trailing
     // slashes. Use the same S3 service writer, with a create-only precondition.
     pub async fn create_marker(&self, path: &str) -> Result<String> {
+        if let Some(oss) = &self.oss {
+            return oss.create(self, path, vec![]).await;
+        }
         use opendal::{
             options::WriteOptions,
             raw::{OpWrite, Service, oio::Write},
@@ -113,31 +118,55 @@ pub(super) type Objects = BTreeMap<String, (String, u64)>;
 
 // The S3 decoder defaults missing Contents to an empty list. Validate the
 // envelope of every page before an empty result can authorize any deletion.
-struct CheckedLists {
+struct CheckedTransport {
     inner: HttpTransporter,
     bucket: String,
     // A Session issues one listing. Reject token cycles even on empty pages.
     seen_tokens: std::sync::Mutex<BTreeSet<String>>,
 }
 
-impl HttpTransport for CheckedLists {
+impl HttpTransport for CheckedTransport {
     async fn fetch(&self, req: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
         let query = req.uri().query().unwrap_or_default();
-        if req.method() != http::Method::GET || !query.split('&').any(|s| s == "list-type=2") {
+        let list =
+            req.method() == http::Method::GET && query.split('&').any(|s| s == "list-type=2");
+        let conditional = matches!(*req.method(), http::Method::PUT | http::Method::POST)
+            && (req.headers().contains_key("if-match")
+                || req.headers().contains_key("if-none-match"));
+        if !list && !conditional {
             return self.inner.fetch(req).await;
         }
         let args: BTreeMap<_, _> = url::form_urlencoded::parse(query.as_bytes())
             .into_owned()
             .collect();
         let response = self.inner.fetch(req).await?;
-        if !response.status().is_success() {
+        if (list && !response.status().is_success())
+            || (conditional && !matches!(response.status().as_u16(), 400 | 501))
+        {
             return Ok(response);
         }
         let (parts, mut body) = response.into_parts();
         let data = body.to_buffer().await?;
-        self.check_page(&data.to_bytes(), &args).map_err(|error| {
-            opendal::Error::new(ErrorKind::Unexpected, "InvalidListResponse").set_source(error)
-        })?;
+        if list {
+            self.check_page(&data.to_bytes(), &args).map_err(|error| {
+                opendal::Error::new(ErrorKind::Unexpected, "InvalidListResponse").set_source(error)
+            })?;
+        } else {
+            #[derive(Deserialize)]
+            struct Rejection {
+                #[serde(rename = "Code")]
+                code: String,
+            }
+            if let Ok(err) = quick_xml::de::from_reader::<_, Rejection>(data.to_bytes().as_ref())
+                && matches!(err.code.as_str(), "NotImplemented" | "UnsupportedHeader")
+            {
+                return Err(
+                    opendal::Error::new(ErrorKind::Unsupported, "ConditionalWrite").set_source(
+                        SyncError::Message("云端不支持条件写入，已停止上传以防覆盖同名文件"),
+                    ),
+                );
+            }
+        }
         let size = data.len() as u64;
         Ok(Response::from_parts(
             parts,
@@ -146,7 +175,7 @@ impl HttpTransport for CheckedLists {
     }
 }
 
-impl CheckedLists {
+impl CheckedTransport {
     fn check_page(&self, data: &[u8], args: &BTreeMap<String, String>) -> Result<()> {
         use SyncError::InvalidListing as invalid;
         use quick_xml::{Reader, events::Event};

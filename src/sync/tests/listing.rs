@@ -71,6 +71,23 @@ fn truncated(page: &str, next: &str) -> String {
 }
 
 #[test]
+fn unsupported_conditional_put_is_not_a_network_outage() {
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, rx) = server(vec![
+        (OK, listing_for("", "<CommonPrefixes><Prefix>other/</Prefix></CommonPrefixes>")),
+        (OK, listing("")),
+        ("400 Bad Request", "<Error><Code>NotImplemented</Code><Message>private</Message><Header>If-None-Match</Header></Error>".into()),
+    ]);
+    assert_eq!(directories(&storage).unwrap(), ["other"]);
+    let err = Binding::prepare(&storage, Origin::Local, "docs", dir.path(), &[])
+        .err()
+        .unwrap();
+    assert!(rx.try_iter().nth(2).unwrap().contains("if-none-match: *"));
+    assert!(!err.retryable(), "{err}");
+    assert!(err.message().contains("条件写入") && !err.message().contains("private"));
+}
+
+#[test]
 fn marker_creation_does_not_overwrite_an_object_created_after_listing() {
     let dir = tempfile::tempdir().unwrap();
     let (s, rx) = server(vec![

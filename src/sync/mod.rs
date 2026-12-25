@@ -6,6 +6,7 @@ mod error;
 mod job;
 mod local;
 mod model;
+mod oss;
 mod reconcile;
 mod remote;
 mod scheduler;

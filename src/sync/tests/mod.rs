@@ -12,6 +12,7 @@ mod conflict;
 #[cfg(windows)]
 mod drive;
 mod listing;
+mod oss_upload;
 mod scheduler;
 mod snapshot;
 mod support;

@@ -95,23 +95,32 @@ impl Transfer<'_> {
         let mut file = fs::File::open(path).map_err(|_| LOCAL)?;
         let size = file.metadata().map_err(|_| LOCAL)?.len();
         self.control.check()?;
+        if self.op.oss.is_some() && etag.is_some() {
+            // A HEAD followed by an unconditional PUT could overwrite a concurrent edit.
+            return Err("OSS 不支持按文件版本安全覆盖，请将修改另存为新文件再同步".into());
+        }
         let tag = if size > CHUNK as u64 {
             self.multipart(key, &mut file, size, &digest, etag).await?
         } else {
             self.control.start(size, 0);
             let mut bytes = Vec::with_capacity(size as usize);
             file.read_to_end(&mut bytes).map_err(|_| LOCAL)?;
-            let put = self.op.write_with(key, bytes);
-            let meta = match etag {
-                Some(v) => put.if_match(v),
-                None => put.if_not_exists(true),
-            }
-            .await
-            .map_err(remote)?;
+            let tag = if let Some(oss) = &self.op.oss {
+                oss.create(self.op, key, bytes).await?
+            } else {
+                let put = self.op.write_with(key, bytes);
+                let meta = match etag {
+                    Some(v) => put.if_match(v),
+                    None => put.if_not_exists(true),
+                }
+                .await
+                .map_err(remote)?;
+                meta.etag()
+                    .ok_or("上传后未返回文件版本，请检查云端文件")?
+                    .to_owned()
+            };
             self.control.advance(size);
-            meta.etag()
-                .ok_or("上传后未返回文件版本，请检查云端文件")?
-                .to_owned()
+            tag
         };
         Ok(Version {
             digest,
