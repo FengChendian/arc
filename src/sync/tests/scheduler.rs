@@ -10,7 +10,7 @@ fn auto_sync_schedules_projects_and_libraries_and_reopens_settings() {
     fs::write(&draft, "one").unwrap();
     let contents = object("papers/ref.txt", "one", 3);
     let (storage, rx) = server(vec![
-        (OK, listing("")),
+        (OK, listing_for("drafts/", "")),
         (OK, String::new()),
         (OK, contents.clone()),
         (OK, object("drafts/", "marker", 0)),
@@ -74,6 +74,7 @@ fn auto_sync_schedules_projects_and_libraries_and_reopens_settings() {
     );
     let mut schedule = SyncSchedule::NEW.with_minutes("17").unwrap();
     assert!(workspace.set_schedule(first, schedule));
+    drop(workspace);
     let mut reopened = Workspace::load(Some(path));
     assert_eq!(
         reopened.entries[first].binding.as_ref().unwrap().schedule,
@@ -170,9 +171,10 @@ fn interval_changes_during_transfer_apply_to_the_next_run() {
     workspace.finish_sync(index, result);
     let due = last + Duration::from_secs(13 * 60);
     assert_eq!(workspace.next_auto_sync(due), None);
-    let reopened = Workspace::load(Some(path));
+    let saved: Vec<crate::workspace::Entry> =
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert_eq!(
-        reopened.entries[index].binding.as_ref().unwrap().schedule,
+        saved.last().unwrap().binding.as_ref().unwrap().schedule,
         schedule
     );
     schedule.enabled = true;
@@ -252,6 +254,7 @@ fn pause_and_cancel_stop_work_and_persist_until_manual_resume() {
         assert_eq!(result.error.is_some(), cancel);
         w.finish_sync(index, result);
         assert_eq!(rx.try_iter().count(), 2);
+        drop(w);
         let mut w = Workspace::load(Some(config));
         w.storage.push(s);
         assert_eq!(w.next_auto_sync(Instant::now()), None);

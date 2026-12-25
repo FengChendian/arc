@@ -10,6 +10,7 @@ mod binding;
 mod conflict;
 #[cfg(windows)]
 mod drive;
+mod listing;
 mod scheduler;
 mod snapshot;
 mod support;

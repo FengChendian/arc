@@ -47,6 +47,10 @@ pub struct Binding {
     #[serde(skip)]
     pub(super) approved: Option<reconcile::Decision>,
     #[serde(skip)]
+    pub(super) delete_review: reconcile::DeletePlan,
+    #[serde(skip)]
+    pub(super) detach_lock: Option<std::sync::Arc<fs::File>>,
+    #[serde(skip)]
     pub(super) detach: bool,
 }
 
@@ -157,7 +161,7 @@ impl Binding {
             match (origin, exists) {
                 (Origin::Cloud, false) => Err("云端目录不存在，请刷新后重新选择".into()),
                 (Origin::Local, true) => Err("云端目录已存在，请换一个目录名".into()),
-                (Origin::Local, false) => op.create_dir(&prefix).await.map_err(remote),
+                (Origin::Local, false) => op.create_marker(&prefix).await.map(|_| ()),
                 (Origin::Cloud, true) => Ok(()),
             }
         })?;
@@ -183,6 +187,8 @@ impl Binding {
             pending: Default::default(),
             decision: None,
             approved: None,
+            delete_review: Vec::new(),
+            detach_lock: None,
             detach: false,
             error: None,
         })

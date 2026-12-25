@@ -1,4 +1,8 @@
-use super::{Binding, LOCAL, Origin, Result, UNSAFE, Version, local::is_link};
+use super::{
+    Binding, LOCAL, Origin, Result, SyncError, UNSAFE, Version,
+    local::is_link,
+    reconcile::{Decision, DeletePlan},
+};
 use crate::workspace::Workspace;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -24,6 +28,8 @@ struct Snapshot<T> {
     prefix: String,
     initial: Option<Origin>,
     versions: T,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    delete_review: DeletePlan,
 }
 
 impl Workspace {
@@ -34,6 +40,10 @@ impl Workspace {
                 let legacy = binding.legacy.is_some();
                 binding.error = binding.load_snapshot().err().map(|e| e.to_string());
                 migrated |= legacy && binding.error.is_none();
+                if binding.error.is_none() && !binding.delete_review.is_empty() {
+                    binding.decision = Some(Decision::Deletes(binding.delete_review.clone()));
+                    binding.error = Some(SyncError::ConfirmDeletes.to_string());
+                }
                 entry.files = binding.files();
             }
         }
@@ -44,7 +54,7 @@ impl Workspace {
 }
 
 impl Binding {
-    pub(super) fn snapshot_path(&self, create: bool) -> Result<PathBuf> {
+    fn metadata_dir(&self, create: bool) -> Result<PathBuf> {
         if self.local.canonicalize().map_err(|_| LOCAL)? != self.local {
             return Err(UNSAFE);
         }
@@ -59,7 +69,27 @@ impl Binding {
         if !meta.is_dir() || is_link(&meta) {
             return Err(UNSAFE);
         }
-        let path = dir.join(FILE);
+        Ok(dir)
+    }
+
+    pub(super) fn lock_directory(&self, create: bool) -> Result<fs::File> {
+        let path = self.metadata_dir(create)?.join("sync.lock");
+        match fs::symlink_metadata(&path) {
+            Ok(m) if !m.is_file() || is_link(&m) => return Err(UNSAFE),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(WRITE.into()),
+            _ => {}
+        }
+        crate::workspace::lock_file(&path).map_err(|e| {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                "此目录正在由另一个同步任务使用".into()
+            } else {
+                WRITE.into()
+            }
+        })
+    }
+
+    pub(super) fn snapshot_path(&self, create: bool) -> Result<PathBuf> {
+        let path = self.metadata_dir(create)?.join(FILE);
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_file() && !is_link(&meta) => Ok(path),
             Ok(_) => Err(UNSAFE),
@@ -68,8 +98,10 @@ impl Binding {
         }
     }
 
-    pub(super) fn load_snapshot(&mut self) -> Result<()> {
+    // The caller keeps the guard through transfer and publication of the new snapshot.
+    pub(super) fn load_snapshot(&mut self) -> Result<fs::File> {
         let create = self.initial.is_some() || self.legacy.is_some();
+        let guard = self.lock_directory(create)?;
         let path = self.snapshot_path(create)?;
         match fs::File::open(&path) {
             Ok(file) => {
@@ -80,6 +112,7 @@ impl Binding {
                 }
                 self.initial = saved.initial;
                 self.versions = saved.versions;
+                self.delete_review = saved.delete_review;
             }
             Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
                 if let Some(legacy) = &self.legacy {
@@ -92,7 +125,7 @@ impl Binding {
         }
         self.versions.retain(|key, _| !reserved(key));
         self.legacy = None;
-        Ok(())
+        Ok(guard)
     }
 
     pub(super) fn save_snapshot(&self) -> Result<()> {
@@ -105,6 +138,7 @@ impl Binding {
             prefix: self.prefix.clone(),
             initial: self.initial,
             versions: &self.versions,
+            delete_review: self.delete_review.clone(),
         };
         let mut temp =
             tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(|_| WRITE)?;

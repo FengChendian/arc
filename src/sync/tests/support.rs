@@ -9,13 +9,31 @@ use std::{
 };
 
 pub(super) fn listing(body: &str) -> String {
-    format!("<ListBucketResult><IsTruncated>false</IsTruncated>{body}</ListBucketResult>")
+    listing_for("docs/", body)
+}
+
+pub(super) fn listing_for(prefix: &str, body: &str) -> String {
+    let count = body.matches("<Contents>").count() + body.matches("<CommonPrefixes>").count();
+    let delimiter = if prefix.is_empty() {
+        "<Delimiter>/</Delimiter>"
+    } else {
+        ""
+    };
+    let prefix = quick_xml::escape::escape(prefix);
+    format!(
+        "<ListBucketResult><Name>shared</Name><Prefix>{prefix}</Prefix>{delimiter}<KeyCount>{count}</KeyCount><IsTruncated>false</IsTruncated>{body}</ListBucketResult>"
+    )
 }
 
 pub(super) fn object(key: &str, etag: &str, size: u64) -> String {
-    listing(&format!(
-        r#"<Contents><Key>{key}</Key><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>"{etag}"</ETag><Size>{size}</Size></Contents>"#
-    ))
+    let prefix = &key[..=key.find('/').unwrap()];
+    let key = quick_xml::escape::escape(key);
+    listing_for(
+        prefix,
+        &format!(
+            r#"<Contents><Key>{key}</Key><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>"{etag}"</ETag><Size>{size}</Size></Contents>"#
+        ),
+    )
 }
 
 // Exercise the production OpenDAL client over loopback, including request signing,

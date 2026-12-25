@@ -28,6 +28,7 @@ fn drive_is_persistent_and_never_runs_as_an_ordinary_binding() {
     workspace
         .add_entry(Kind::Project, "drive", "", Some(binding))
         .unwrap();
+    drop(workspace);
     let mut workspace = Workspace::load(Some(path.clone()));
     assert_eq!(workspace.entries[i].binding.as_ref().unwrap().drive_id, id);
     assert_eq!(workspace.drives_due(), [i]);
@@ -37,6 +38,7 @@ fn drive_is_persistent_and_never_runs_as_an_ordinary_binding() {
     );
     let schedule = AUTOMATIC.with_minutes("17").unwrap();
     assert!(workspace.set_schedule(i, schedule));
+    drop(workspace);
     let mut workspace = Workspace::load(Some(path.clone()));
     assert_eq!(
         workspace.entries[i].binding.as_ref().unwrap().schedule,
@@ -48,6 +50,7 @@ fn drive_is_persistent_and_never_runs_as_an_ordinary_binding() {
         ..schedule
     };
     assert!(workspace.set_schedule(i, disabled));
+    drop(workspace);
     let workspace = Workspace::load(Some(path));
     assert_eq!(
         workspace.entries[i].binding.as_ref().unwrap().schedule,
@@ -213,6 +216,7 @@ fn replace_via_temporary_file_then_delete_and_recreate() {
         (OK, list),
         (OK, String::new()),
         (OK, object("docs/a.txt", "new", 6)),
+        (OK, object("docs/a.txt", "new", 6)),
         ("204 No Content", String::new()),
         (OK, object("docs/a.txt", "remote", 9)),
     ]);
@@ -227,6 +231,8 @@ fn replace_via_temporary_file_then_delete_and_recreate() {
     let requests = rx.try_iter().collect::<Vec<_>>();
     assert!(requests.last().unwrap().contains("if-match: \"old\""));
     fs::remove_file(&path).unwrap();
+    binding.sync(&storage);
+    assert!(binding.approve(None));
     binding.sync(&storage);
     assert_eq!(binding.error, None);
     assert!(rx.try_iter().last().unwrap().starts_with("DELETE "));
@@ -269,8 +275,14 @@ fn new_local_file_then_concurrent_remote_edit_is_not_overwritten() {
 #[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
 fn remove_online_only_file_when_remote_deleted_without_downloading() {
     let list = object("docs/a.txt", "old", 4);
-    let (dir, storage, rx, mut binding) =
-        setup(vec![(OK, list.clone()), (OK, list), (OK, listing(""))]);
+    let (dir, storage, rx, mut binding) = setup(vec![
+        (OK, list.clone()),
+        (OK, list),
+        (OK, listing("")),
+        (OK, listing("")),
+    ]);
+    binding.sync(&storage);
+    assert!(binding.approve(None));
     binding.sync_with_recycle(
         &storage,
         |_| panic!("should not recycle a placeholder"),
@@ -278,7 +290,7 @@ fn remove_online_only_file_when_remote_deleted_without_downloading() {
     );
     assert_eq!(binding.error, None);
     assert!(!dir.0.path().join("a.txt").exists());
-    assert_eq!(rx.try_iter().count(), 3);
+    assert_eq!(rx.try_iter().count(), 4);
 }
 
 #[test]
@@ -291,10 +303,13 @@ fn remote_delete_recycles_a_downloaded_file() {
         (OK, "hello".into()),
         (OK, "hello".into()),
         (OK, listing("")),
+        (OK, listing("")),
     ]);
     assert_eq!(fs::read(dir.0.path().join("a.txt")).unwrap(), b"hello");
     let recycled = tempfile::tempdir().unwrap();
     let backup = recycled.path().join("backup");
+    binding.sync(&storage);
+    assert!(binding.approve(None));
     binding.sync_with_recycle(
         &storage,
         |path| {

@@ -1,5 +1,5 @@
 use super::{MainApp, Route, panel};
-use crate::sync::{Binding, Origin};
+use crate::sync::{Binding, ConflictInfo, Origin};
 use gpui_kit::{
     assets::IconName,
     component::{
@@ -13,6 +13,24 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
+
+impl ConflictInfo<'_> {
+    fn action_label(&self, source: Origin) -> Option<&'static str> {
+        match source {
+            Origin::Local if self.allow_local => Some(if self.cloud_exists {
+                "用本地覆盖云端"
+            } else {
+                "恢复云端副本"
+            }),
+            Origin::Cloud if self.allow_cloud => Some(if self.local_exists {
+                "用云端覆盖本地"
+            } else {
+                "恢复本地副本"
+            }),
+            _ => None,
+        }
+    }
+}
 
 impl MainApp {
     fn edit_interval(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -327,31 +345,11 @@ impl MainApp {
             return row;
         }
         let mut actions = v_flex().gap_2();
-        if let Some((key, local, cloud)) = binding.conflict() {
+        if let Some(conflict) = binding.conflict() {
+            let key = conflict.key;
             let mut row = h_flex().gap_2();
-            for (side, id, label, enabled) in [
-                (
-                    Origin::Local,
-                    "keep-local",
-                    if cloud {
-                        "用本地覆盖云端"
-                    } else {
-                        "恢复云端副本"
-                    },
-                    local,
-                ),
-                (
-                    Origin::Cloud,
-                    "keep-cloud",
-                    if local {
-                        "用云端覆盖本地"
-                    } else {
-                        "恢复本地副本"
-                    },
-                    cloud,
-                ),
-            ] {
-                if enabled {
+            for (side, id) in [(Origin::Local, "keep-local"), (Origin::Cloud, "keep-cloud")] {
+                if let Some(label) = conflict.action_label(side) {
                     row = row.child(
                         Button::new((id, index))
                             .small()
@@ -483,5 +481,41 @@ impl MainApp {
                     true
                 })
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ConflictInfo, Origin};
+
+    #[test]
+    fn conflict_labels_distinguish_overwrite_from_restore() {
+        for (source, other, overwrite, restore) in [
+            (
+                Origin::Cloud,
+                Origin::Local,
+                "用云端覆盖本地",
+                "恢复本地副本",
+            ),
+            (
+                Origin::Local,
+                Origin::Cloud,
+                "用本地覆盖云端",
+                "恢复云端副本",
+            ),
+        ] {
+            let mut conflict = ConflictInfo {
+                key: "a",
+                local_exists: true,
+                cloud_exists: true,
+                allow_local: source == Origin::Local,
+                allow_cloud: source == Origin::Cloud,
+            };
+            assert_eq!(conflict.action_label(other), None);
+            assert_eq!(conflict.action_label(source), Some(overwrite));
+            conflict.local_exists = source == Origin::Local;
+            conflict.cloud_exists = source == Origin::Cloud;
+            assert_eq!(conflict.action_label(source), Some(restore));
+        }
     }
 }

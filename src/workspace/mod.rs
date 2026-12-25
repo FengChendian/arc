@@ -1,5 +1,6 @@
 use crate::demo_task::SyncTask;
 mod persistence;
+pub(crate) use persistence::lock_file;
 #[cfg(test)]
 mod tests;
 
@@ -28,7 +29,9 @@ pub struct Entry {
 }
 
 pub struct Workspace {
-    path: Option<PathBuf>,
+    path: PathBuf,
+    // A stable sibling stays locked while the JSON files are atomically replaced.
+    _lock: std::fs::File,
     pub storage: Vec<Storage>,
     storage_load_failed: bool,
     pub entries: Vec<Entry>,
@@ -87,11 +90,7 @@ impl Workspace {
     pub fn reserved_paths(&self) -> Vec<PathBuf> {
         self.bindings()
             .map(|(_, binding)| binding.local.clone())
-            .chain(
-                self.path
-                    .as_ref()
-                    .and_then(|p| p.parent()?.canonicalize().ok()),
-            )
+            .chain(self.path.parent().and_then(|p| p.canonicalize().ok()))
             .collect()
     }
 

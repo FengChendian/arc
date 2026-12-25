@@ -4,8 +4,8 @@ fn manual_bindings_stay_manual_and_idle_checks_do_not_rewrite_snapshots() {
     let dir = tempfile::tempdir().unwrap();
     let (storage, rx) = server(vec![
         (OK, object("empty/", "marker", 0)),
-        (OK, listing("")),
-        (OK, listing("")),
+        (OK, listing_for("empty/", "")),
+        (OK, listing_for("empty/", "")),
     ]);
     let mut binding = Binding::prepare(&storage, Origin::Cloud, "empty", dir.path(), &[]).unwrap();
     binding.sync(&storage);
@@ -145,6 +145,7 @@ fn legacy_versions_migrate_independently_and_failed_migrations_are_preserved() {
         entries[1]["binding"]["versions"]
     );
     fs::create_dir(root.join("second")).unwrap();
+    drop(workspace);
     load();
     assert!(!fs::read_to_string(&path).unwrap().contains("versions"));
     let reopened = load();
@@ -155,4 +156,29 @@ fn legacy_versions_migrate_independently_and_failed_migrations_are_preserved() {
         assert_eq!(binding.versions.len(), 1);
         assert_eq!(binding.versions[&item.name].digest, item.name);
     }
+}
+
+#[test]
+fn directory_lock_blocks_other_sync_and_detach_until_released() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = tempfile::tempdir().unwrap();
+    let list = many(&["a"]);
+    let (s, rx) = server(vec![(OK, list.clone()), (OK, list), (OK, "1".into())]);
+    let mut b = Binding::prepare(&s, Origin::Cloud, "docs", dir.path(), &[]).unwrap();
+    let guard = b.load_snapshot().unwrap();
+    b.sync(&s);
+    assert!(b.error.as_deref().unwrap().contains("另一个同步任务"));
+    assert_eq!(rx.try_iter().count(), 1);
+    let mut w = Workspace::load(Some(cfg.path().join("test.json")));
+    let i = w.entries.len();
+    w.add_entry(Kind::Project, "locked", "", Some(b)).unwrap();
+    let result = w.begin_detach(i).unwrap().run(|_, _, _| {});
+    assert!(!result.detaching());
+    w.finish_sync(i, result);
+    let b = w.entries[i].binding.as_mut().unwrap();
+    assert!(b.error.as_deref().unwrap().contains("另一个同步任务"));
+    drop(guard);
+    b.sync(&s);
+    assert_eq!(b.error, None);
+    assert_eq!(fs::read(dir.path().join("a")).unwrap(), b"1");
 }

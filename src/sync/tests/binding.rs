@@ -5,7 +5,8 @@ fn select_prefix_pull_reopen_and_push_edits() {
     let (storage, rx) = server(vec![
         (
             OK,
-            listing(
+            listing_for(
+                "",
                 "<CommonPrefixes><Prefix>beta/</Prefix></CommonPrefixes><CommonPrefixes><Prefix>alpha/</Prefix></CommonPrefixes>",
             ),
         ),
@@ -44,6 +45,7 @@ fn select_prefix_pull_reopen_and_push_edits() {
     let json = fs::read_to_string(&path).unwrap();
     assert!(!json.contains("versions") && !json.contains("sub/file.txt"));
     assert!(!json.contains("example-secret") && !json.contains("example-id"));
+    drop(workspace);
     let mut reopened = Workspace::load(Some(path));
     let entry = reopened.entries.last_mut().unwrap();
     assert_eq!(entry.files.len(), 1);
@@ -76,7 +78,7 @@ fn select_prefix_pull_reopen_and_push_edits() {
 #[test]
 fn local_source_creates_only_a_prefix_and_uploads_new_objects() {
     let (storage, rx) = server(vec![
-        (OK, listing("")),
+        (OK, listing_for("papers/", "")),
         (OK, String::new()),
         (OK, object("papers/", "marker", 0)),
         (OK, String::new()),
@@ -91,6 +93,7 @@ fn local_source_creates_only_a_prefix_and_uploads_new_objects() {
     let calls: Vec<_> = rx.try_iter().collect();
     assert!(calls[0].contains("prefix=papers"));
     assert!(calls[1].starts_with("PUT /shared/papers/ "), "{}", calls[1]);
+    assert!(calls[1].contains("if-none-match: *"));
     assert!(calls[3].starts_with("PUT /shared/papers/draft.txt "));
     assert!(
         calls[3].contains("if-none-match: *") && calls[3].ends_with("sample"),
@@ -152,7 +155,10 @@ fn unsafe_or_unrelated_keys_never_reach_disk() {
     for key in ["docs/../evil", "docs/C:/evil", "other/evil"] {
         let dir = tempfile::tempdir().unwrap();
         let list = object(key, "v1", 1);
-        let (storage, rx) = server(vec![(OK, list.clone()), (OK, list)]);
+        let (storage, rx) = server(vec![
+            (OK, many(&["a"])),
+            (OK, list.replace("<Prefix>other/", "<Prefix>docs/")),
+        ]);
         let mut binding =
             Binding::prepare(&storage, Origin::Cloud, "docs", dir.path(), &[]).unwrap();
         binding.sync(&storage);
@@ -188,6 +194,7 @@ fn empty_directory_markers_and_exclusions_round_trip() {
     let calls: Vec<_> = rx.try_iter().collect();
     assert_eq!(calls.len(), 4);
     assert!(calls[3].starts_with("PUT /shared/docs/new/ "));
+    assert!(calls[3].contains("if-none-match: *"));
     b.sync(&s);
     assert_eq!(b.error, None);
     assert!(!dir.path().join("new").exists());
@@ -208,6 +215,7 @@ fn detach_keeps_local_data_and_frees_binding() {
     w.add_entry(Kind::Project, "test", "", Some(b)).unwrap();
     let result = w.begin_detach(index).unwrap().run(|_, _, _| {});
     w.finish_sync(index, result);
+    drop(w);
     assert!(
         Workspace::load(Some(config)).entries[index]
             .binding

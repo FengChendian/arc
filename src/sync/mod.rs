@@ -41,5 +41,6 @@ use uuid::Uuid;
 pub use binding::Binding;
 pub use error::SyncError;
 use error::*;
+pub use reconcile::ConflictInfo;
 pub use remote::directories;
 use remote::{Session, run};

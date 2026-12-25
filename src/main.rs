@@ -17,8 +17,9 @@ const WINDOW_TITLE: &str = if cfg!(feature = "demo") {
     "Arc"
 };
 
-fn main() {
-    application().with_assets(assets::AllAssets).run(|cx| {
+fn main() -> std::io::Result<()> {
+    let workspace = Workspace::local()?;
+    application().with_assets(assets::AllAssets).run(move |cx| {
         init(cx);
         let bounds = Bounds::centered(None, size(px(1200.), px(700.)), cx);
         let options = WindowOptions {
@@ -30,10 +31,11 @@ fn main() {
                 WindowOptions::default()
             }
         };
-        open_window(options, cx, |window, cx| {
+        open_window(options, cx, move |window, cx| {
             window.set_window_title(WINDOW_TITLE);
-            cx.new(|cx| MainApp::new(Workspace::local(), window, cx))
+            cx.new(|cx| MainApp::new(workspace, window, cx))
         })
         .detach_and_log_err(cx);
     });
+    Ok(())
 }

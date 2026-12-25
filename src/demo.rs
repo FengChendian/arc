@@ -143,6 +143,7 @@ mod tests {
         let saved: Vec<Entry> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].name, "Draft");
+        drop(workspace);
         assert_eq!(Workspace::load(Some(path)).count(Kind::Project), 2);
     }
 }

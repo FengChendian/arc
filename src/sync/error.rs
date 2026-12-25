@@ -43,7 +43,7 @@ impl SyncError {
             Self::Local => "无法访问本地目录，请检查路径和读写权限",
             Self::Recycle => "无法将本地文件移入系统回收站，已停止同步",
             Self::InvalidListing => "云端目录列表异常，已停止同步",
-            Self::ConfirmDeletes => "检测到批量删除，请核对清单后确认",
+            Self::ConfirmDeletes => "检测到批量删除或目录清空，请核对清单后确认",
             Self::Paused => "已暂停",
             Self::Cancelled => "已取消本次同步",
             Self::Message(s) => s,

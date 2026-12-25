@@ -7,11 +7,14 @@ fn local_delete_requires_unchanged_cloud_and_conditional_request() {
         (OK, list.clone()),
         (OK, "one".into()),
         (OK, object("docs/a", "two", 3)),
+        (OK, object("docs/a", "two", 3)),
+        (OK, list.clone()),
         (OK, list.clone()),
         (
             "412 Precondition Failed",
             "<Error><Code>PreconditionFailed</Code></Error>".into(),
         ),
+        (OK, list.clone()),
         (OK, list),
         ("204 No Content", String::new()),
     ]);
@@ -20,6 +23,8 @@ fn local_delete_requires_unchanged_cloud_and_conditional_request() {
     binding.sync(&storage);
     fs::remove_file(dir.path().join("a")).unwrap();
     for _ in 0..2 {
+        binding.sync(&storage);
+        assert!(binding.approve(None));
         binding.sync(&storage);
         assert!(
             binding
@@ -31,11 +36,13 @@ fn local_delete_requires_unchanged_cloud_and_conditional_request() {
         assert_eq!(binding.versions.len(), 1);
     }
     binding.sync(&storage);
+    assert!(binding.approve(None));
+    binding.sync(&storage);
     assert_eq!(binding.error, None);
     assert!(binding.versions.is_empty());
     let calls: Vec<_> = rx.try_iter().collect();
-    assert_eq!(calls.len(), 8);
-    for i in [5, 7] {
+    assert_eq!(calls.len(), 11);
+    for i in [7, 10] {
         assert!(calls[i].starts_with("DELETE /shared/docs/a "));
         assert!(calls[i].contains("if-match: \"one\""));
     }
@@ -48,6 +55,9 @@ fn cloud_delete_checks_content_and_forgets_deleted_files() {
         (OK, list.clone()),
         (OK, list),
         (OK, "one".into()),
+        (OK, listing("")),
+        (OK, listing("")),
+        (OK, listing("")),
         (OK, listing("")),
         (OK, listing("")),
         (OK, listing("")),
@@ -66,6 +76,8 @@ fn cloud_delete_checks_content_and_forgets_deleted_files() {
         .set_modified(binding.versions["a"].modified.unwrap())
         .unwrap();
     binding.sync(&storage);
+    assert!(binding.approve(None));
+    binding.sync(&storage);
     assert!(
         binding
             .error
@@ -75,6 +87,8 @@ fn cloud_delete_checks_content_and_forgets_deleted_files() {
     );
     assert_eq!(fs::read(&path).unwrap(), b"two");
     fs::write(&path, "one").unwrap();
+    binding.sync(&storage);
+    assert!(binding.approve(None));
     binding.sync_with_recycle(&storage, |_| Err(RECYCLE), |_, _, _| {});
     assert!(
         binding
@@ -87,6 +101,8 @@ fn cloud_delete_checks_content_and_forgets_deleted_files() {
     assert!(binding.versions.contains_key("a"));
     let bin = tempfile::tempdir().unwrap();
     let recycled = bin.path().join("a");
+    binding.sync(&storage);
+    assert!(binding.approve(None));
     binding.sync_with_recycle(
         &storage,
         |file| fs::rename(file, &recycled).map_err(|_| RECYCLE),
@@ -213,7 +229,9 @@ fn conflict_marks_row_and_resolution_is_bound_to_reviewed_versions() {
         fs::write(&path, "edited").unwrap();
         b.sync(&s);
         assert_eq!(b.files()[0].status, Status::Failed);
-        assert_eq!(b.conflict(), Some(("a", true, true)));
+        let conflict = b.conflict().unwrap();
+        assert_eq!(conflict.key, "a");
+        assert!(conflict.allow_local && conflict.allow_cloud);
         assert!(b.approve(Some(side)));
         fs::write(&path, "changed").unwrap();
         b.sync(&s);
@@ -279,6 +297,7 @@ fn resolving_one_edit_never_authorizes_other_deletions() {
         (OK, "3".into()),
         (OK, "4".into()),
         (OK, edited.clone()),
+        (OK, edited.clone()),
         (OK, edited),
         (OK, "aa".into()),
     ]);
@@ -288,9 +307,114 @@ fn resolving_one_edit_never_authorizes_other_deletions() {
     let run =
         |b: &mut Binding| b.sync_with_recycle(&s, |_| panic!("unapproved delete"), |_, _, _| {});
     run(&mut b);
+    assert!(b.approve(None));
+    run(&mut b);
     assert!(b.approve(Some(Origin::Cloud)));
     run(&mut b);
     assert_eq!(b.deletion_list().unwrap().len(), 3);
     assert_eq!(fs::read(dir.path().join("a")).unwrap(), b"aa");
     assert!(dir.path().join("b").exists());
+}
+
+#[test]
+fn pending_deletion_survives_restart_retry_and_shrinking_below_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = tempfile::tempdir().unwrap();
+    let path = cfg.path().join("workspace.json");
+    let list = many(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]);
+    let mut responses = vec![(OK, list.clone()), (OK, list.clone())];
+    responses.extend((0..10).map(|_| (OK, "1".into())));
+    responses.extend((0..4).map(|_| (OK, list.clone())));
+    responses.extend([
+        (OK, String::new()),
+        ("204 No Content", String::new()),
+        ("204 No Content", String::new()),
+    ]);
+    let (s, rx) = server(responses);
+    let mut b = Binding::prepare(&s, Origin::Cloud, "docs", dir.path(), &[])
+        .unwrap()
+        .with_schedule(AUTOMATIC);
+    b.sync(&s);
+    assert_eq!(b.error, None);
+    for key in ["a", "b", "c"] {
+        fs::remove_file(dir.path().join(key)).unwrap();
+    }
+    fs::write(dir.path().join("k"), "1").unwrap();
+    b.sync(&s);
+    assert_eq!(b.deletion_list().unwrap().len(), 3);
+    assert_eq!(b.versions.len(), 10);
+    let mut w = Workspace::load(Some(path.clone()));
+    w.storage.push(s.clone());
+    let i = w.entries.len();
+    w.add_entry(Kind::Project, "review", "", Some(b)).unwrap();
+    drop(w);
+
+    let mut w = Workspace::load(Some(path.clone()));
+    w.storage.push(s.clone());
+    assert_eq!(w.next_auto_sync(Instant::now()), None);
+    let b = w.entries[i].binding.as_mut().unwrap();
+    assert_eq!(b.deletion_list().unwrap().len(), 3);
+    fs::write(dir.path().join("c"), "1").unwrap();
+    for _ in 0..2 {
+        b.sync(&s);
+        assert_eq!(b.deletion_list().unwrap().len(), 2);
+    }
+    assert!(rx.try_iter().all(|r| r.starts_with("GET ")));
+    assert!(b.approve(None));
+    b.sync(&s);
+    assert_eq!(b.error, None);
+    let requests: Vec<_> = rx.try_iter().collect();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[1].starts_with("PUT /shared/docs/k "));
+    assert!(requests[2].starts_with("DELETE /shared/docs/b "));
+    assert!(requests[3].starts_with("DELETE /shared/docs/a "));
+    drop(w);
+    let w = Workspace::load(Some(path));
+    assert!(
+        w.entries[i]
+            .binding
+            .as_ref()
+            .unwrap()
+            .deletion_list()
+            .is_none()
+    );
+}
+
+#[test]
+fn initial_conflict_keeps_both_versions_visible_but_only_allows_source() {
+    for source in [Origin::Local, Origin::Cloud] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        let list = many(&["a"]);
+        let mut responses = if source == Origin::Local {
+            vec![(OK, listing("")), (OK, String::new())]
+        } else {
+            vec![(OK, list.clone())]
+        };
+        responses.extend([(OK, list.clone()), (OK, list), (OK, "1".into())]);
+        let (s, rx) = server(responses);
+        let mut b = Binding::prepare(&s, source, "docs", dir.path(), &[]).unwrap();
+        fs::write(&path, "edited").unwrap();
+        b.sync(&s);
+        let conflict = b.conflict().unwrap();
+        assert!(conflict.local_exists && conflict.cloud_exists);
+        assert_eq!(conflict.allow_cloud, source == Origin::Cloud);
+        assert_eq!(conflict.allow_local, source == Origin::Local);
+        let other = if source == Origin::Local {
+            Origin::Cloud
+        } else {
+            Origin::Local
+        };
+        assert!(!b.approve(Some(other)));
+        assert!(b.approve(Some(source)));
+        b.sync(&s);
+        assert_eq!(b.error, None);
+        let last = rx.try_iter().last().unwrap();
+        assert!(last.contains("if-match: \"new\""));
+        if source == Origin::Local {
+            assert!(last.starts_with("PUT /shared/docs/a ") && last.ends_with("edited"));
+        } else {
+            assert_eq!(fs::read(path).unwrap(), b"1");
+        }
+    }
 }

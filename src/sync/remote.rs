@@ -43,14 +43,34 @@ impl Session {
         let op = cloud::operator(&storage).map_err(remote)?;
         let ctx = op
             .context()
-            .with_http_transport(HttpTransporter::new(CheckedLists(
-                op.context().http_transport().clone(),
-            )));
+            .with_http_transport(HttpTransporter::new(CheckedLists {
+                inner: op.context().http_transport().clone(),
+                bucket: storage.bucket.clone(),
+                seen_tokens: Default::default(),
+            }));
         Ok(Self {
             operator: op.with_context(ctx),
             storage,
         })
     }
+    // Operator::create_dir writes unconditionally and write_with rejects trailing
+    // slashes. Use the same S3 service writer, with a create-only precondition.
+    pub async fn create_marker(&self, path: &str) -> Result<String> {
+        use opendal::{
+            options::WriteOptions,
+            raw::{OpWrite, Service, oio::Write},
+        };
+        let service = self.service();
+        let opts = WriteOptions {
+            if_not_exists: true,
+            ..Default::default()
+        };
+        let (args, _) = OpWrite::from_options(&service.capability(), opts).map_err(remote)?;
+        let mut writer = service.write(self.context(), path, args).map_err(remote)?;
+        let meta = writer.close().await.map_err(remote)?;
+        Ok(meta.etag().unwrap_or_default().to_owned())
+    }
+
     pub async fn objects(
         &self,
         prefix: &str,
@@ -93,30 +113,31 @@ pub(super) type Objects = BTreeMap<String, (String, u64)>;
 
 // The S3 decoder defaults missing Contents to an empty list. Validate the
 // envelope of every page before an empty result can authorize any deletion.
-struct CheckedLists(HttpTransporter);
+struct CheckedLists {
+    inner: HttpTransporter,
+    bucket: String,
+    // A Session issues one listing. Reject token cycles even on empty pages.
+    seen_tokens: std::sync::Mutex<BTreeSet<String>>,
+}
+
 impl HttpTransport for CheckedLists {
     async fn fetch(&self, req: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
-        let list = req.method() == http::Method::GET
-            && req
-                .uri()
-                .query()
-                .is_some_and(|q| q.split('&').any(|s| s == "list-type=2"));
-        let grouped = req.uri().query().is_some_and(|q| {
-            url::form_urlencoded::parse(q.as_bytes())
-                .any(|(k, v)| k == "delimiter" && !v.is_empty())
-        });
-        let response = self.0.fetch(req).await?;
-        if !list || !response.status().is_success() {
+        let query = req.uri().query().unwrap_or_default();
+        if req.method() != http::Method::GET || !query.split('&').any(|s| s == "list-type=2") {
+            return self.inner.fetch(req).await;
+        }
+        let args: BTreeMap<_, _> = url::form_urlencoded::parse(query.as_bytes())
+            .into_owned()
+            .collect();
+        let response = self.inner.fetch(req).await?;
+        if !response.status().is_success() {
             return Ok(response);
         }
         let (parts, mut body) = response.into_parts();
         let data = body.to_buffer().await?;
-        if !valid_page(&data.to_bytes(), grouped) {
-            return Err(
-                opendal::Error::new(ErrorKind::Unexpected, "InvalidListResponse")
-                    .set_source(SyncError::InvalidListing),
-            );
-        }
+        self.check_page(&data.to_bytes(), &args).map_err(|error| {
+            opendal::Error::new(ErrorKind::Unexpected, "InvalidListResponse").set_source(error)
+        })?;
         let size = data.len() as u64;
         Ok(Response::from_parts(
             parts,
@@ -124,82 +145,97 @@ impl HttpTransport for CheckedLists {
         ))
     }
 }
-fn valid_page(data: &[u8], grouped: bool) -> bool {
-    use quick_xml::{Reader, events::Event};
-    let mut reader = Reader::from_reader(data);
-    reader.config_mut().trim_text(true);
-    let mut depth = 0;
-    let mut closed = false;
-    let mut truncated = None;
-    let mut token = false;
-    let mut count = None;
-    let mut actual = 0usize;
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(el)) => {
-                let name = el.name();
-                if depth == 0 && (closed || name.as_ref() != "ListBucketResult") {
-                    return false;
+
+impl CheckedLists {
+    fn check_page(&self, data: &[u8], args: &BTreeMap<String, String>) -> Result<()> {
+        use SyncError::InvalidListing as invalid;
+        use quick_xml::{Reader, events::Event};
+        let arg = |name: &str| args.get(name).map_or("", String::as_str);
+        let mut reader = Reader::from_reader(data);
+        reader.config_mut().trim_text(true);
+        reader.config_mut().expand_empty_elements = true;
+        let mut fields = BTreeMap::new();
+        let mut actual = 0usize;
+        let mut opened = false;
+        let mut closed = false;
+        loop {
+            let start = reader.buffer_position() as usize;
+            match reader.read_event().map_err(|_| invalid)? {
+                Event::Start(el) if !opened && el.name().as_ref() == "ListBucketResult" => {
+                    opened = true
                 }
-                if depth == 1 {
+                Event::Start(el) if opened && !closed => {
+                    let name = el.name();
                     match name.as_ref() {
-                        "IsTruncated" if truncated.is_none() => {
-                            truncated = match reader.read_text(name).as_deref() {
-                                Ok("true") => Some(true),
-                                Ok("false") => Some(false),
-                                _ => return false,
-                            };
-                            continue;
+                        "Contents" => {
+                            // OpenDAL converts slash-terminated keys to zero-sized directories.
+                            // Validate their wire size before that information is lost.
+                            reader.read_to_end(name).map_err(|_| invalid)?;
+                            #[derive(Deserialize)]
+                            #[serde(rename_all = "PascalCase")]
+                            struct Object {
+                                key: String,
+                                size: u64,
+                            }
+                            let entry: Object = quick_xml::de::from_reader(
+                                &data[start..reader.buffer_position() as usize],
+                            )
+                            .map_err(|_| invalid)?;
+                            if entry.key.ends_with('/') && entry.size != 0 {
+                                return Err("云端存在以 / 结尾的非空对象，无法作为目录同步".into());
+                            }
+                            actual += 1;
                         }
-                        "KeyCount" if count.is_none() => {
-                            let Ok(n) = reader.read_text(name) else {
-                                return false;
-                            };
-                            let Ok(n) = n.parse::<usize>() else {
-                                return false;
-                            };
-                            count = Some(n);
-                            continue;
+                        "CommonPrefixes" if !arg("delimiter").is_empty() => {
+                            reader.read_to_end(name).map_err(|_| invalid)?;
+                            actual += 1;
                         }
-                        "NextContinuationToken" => {
-                            token = reader.read_text(name).is_ok_and(|t| !t.trim().is_empty());
-                            continue;
+                        "IsTruncated"
+                        | "KeyCount"
+                        | "Name"
+                        | "Prefix"
+                        | "MaxKeys"
+                        | "Delimiter"
+                        | "ContinuationToken"
+                        | "NextContinuationToken"
+                        | "StartAfter"
+                        | "EncodingType" => {
+                            let raw = reader.read_text(name).map_err(|_| invalid)?;
+                            let value = quick_xml::escape::unescape(&raw).map_err(|_| invalid)?;
+                            if fields
+                                .insert(name.as_ref().to_owned(), value.into_owned())
+                                .is_some()
+                            {
+                                return Err(invalid);
+                            }
                         }
-                        "Contents" => actual += 1,
-                        "CommonPrefixes" if grouped => actual += 1,
-                        "Name" | "Prefix" | "MaxKeys" | "Delimiter" | "ContinuationToken"
-                        | "StartAfter" | "EncodingType" => {}
-                        _ => return false,
+                        _ => return Err(invalid),
                     }
                 }
-                depth += 1
-            }
-            Ok(Event::End(_)) => {
-                depth -= 1;
-                if depth == 0 {
+                Event::End(el) if opened && !closed && el.name().as_ref() == "ListBucketResult" => {
                     closed = true
                 }
+                Event::Decl(_) | Event::Comment(_) => {}
+                Event::Eof if closed => break,
+                _ => return Err(invalid),
             }
-            Ok(Event::Eof) => {
-                return closed
-                    && depth == 0
-                    && truncated == Some(token)
-                    && count.is_none_or(|n| n == actual);
-            }
-            Ok(Event::Empty(el))
-                if depth == 1
-                    && matches!(
-                        el.name().as_ref(),
-                        "Prefix"
-                            | "Delimiter"
-                            | "StartAfter"
-                            | "ContinuationToken"
-                            | "NextContinuationToken"
-                    ) => {}
-            Ok(Event::Empty(_)) if depth >= 2 => {}
-            Ok(Event::Decl(_) | Event::Comment(_)) => {}
-            Ok(Event::Text(_) | Event::GeneralRef(_) | Event::CData(_)) if depth >= 2 => {}
-            _ => return false,
         }
+        let field = |name: &str| fields.get(name).map(String::as_str);
+        let next = field("NextContinuationToken").unwrap_or_default();
+        if field("Name") != Some(self.bucket.as_str())
+            || field("Prefix") != Some(arg("prefix"))
+            || field("KeyCount").and_then(|n| n.parse().ok()) != Some(actual)
+            || field("ContinuationToken").unwrap_or_default() != arg("continuation-token")
+            || field("Delimiter").unwrap_or_default() != arg("delimiter")
+            || field("StartAfter").unwrap_or_default() != arg("start-after")
+            || !field("EncodingType").unwrap_or_default().is_empty()
+            || field("IsTruncated") != Some(if next.is_empty() { "false" } else { "true" })
+            || (!next.is_empty()
+                && (next.trim().is_empty()
+                    || !self.seen_tokens.lock().unwrap().insert(next.to_owned())))
+        {
+            return Err(invalid);
+        }
+        Ok(())
     }
 }

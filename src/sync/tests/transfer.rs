@@ -36,6 +36,7 @@ fn interrupted_library_upload_resumes_from_the_last_saved_file() {
     assert!(result.error.as_deref().unwrap().ends_with(" · b"));
     workspace.finish_sync(index, result);
 
+    drop(workspace);
     let mut reopened = Workspace::load(Some(path));
     reopened.storage.push(storage);
     assert_eq!(reopened.entries[index].files.len(), 1);

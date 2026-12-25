@@ -1,36 +1,64 @@
 use super::{Storage, Workspace};
 use crate::cloud::credentials;
 use serde::Serialize;
-use std::{fs, io, path::PathBuf};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+pub(crate) fn lock_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::File::options();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::*;
+        options
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    file.try_lock()?;
+    Ok(file)
+}
 
 impl Workspace {
-    pub fn local() -> Self {
+    pub fn local() -> io::Result<Self> {
         let file = if cfg!(feature = "demo") {
             "demo.json"
         } else {
             "workspace.json"
         };
-        Self::load(dirs::data_local_dir().map(|dir| dir.join("ArcSync").join(file)))
+        let dir = dirs::data_local_dir().ok_or(io::ErrorKind::NotFound)?;
+        Self::open(dir.join("ArcSync").join(file))
     }
 
+    #[cfg(test)]
     pub fn load(path: Option<PathBuf>) -> Self {
-        let result = path.as_ref().map_or_else(
-            || Err(io::ErrorKind::NotFound.into()),
-            |path| match fs::File::open(path) {
-                Ok(file) => Ok(serde_json::from_reader(file)?),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-                Err(err) => Err(err),
-            },
-        );
-        let storage = path.as_ref().map_or(Ok(Vec::new()), |path| {
-            match fs::File::open(path.with_extension("s3.json")) {
+        Self::open(path.unwrap()).unwrap()
+    }
+
+    pub(super) fn open(path: PathBuf) -> io::Result<Self> {
+        fs::create_dir_all(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        let lock = lock_file(&path.with_extension("lock")).map_err(|e| {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                io::Error::new(e.kind(), "此工作区已在另一个 Arc 实例中打开")
+            } else {
+                e
+            }
+        })?;
+        fn read<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Vec<T>> {
+            match fs::File::open(path) {
                 Ok(file) => Ok(serde_json::from_reader(file)?),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
                 Err(err) => Err(err),
             }
-        });
+        }
+        let result = read(&path);
+        let storage = read(&path.with_extension("s3.json"));
         let mut workspace = Self {
             path,
+            _lock: lock,
             storage_load_failed: storage.is_err(),
             storage: storage.unwrap_or_default(),
             entries: Vec::new(),
@@ -43,7 +71,7 @@ impl Workspace {
         workspace.local_start = workspace.entries.len();
         workspace.entries.extend(result.unwrap_or_default());
         workspace.restore_bindings();
-        workspace
+        Ok(workspace)
     }
 
     pub fn update_storage(
@@ -51,14 +79,13 @@ impl Workspace {
         index: Option<usize>,
         value: Option<Storage>,
     ) -> Result<(), &'static str> {
+        if self.load_failed {
+            return Err("无法读取本地工作区，无法确认存储关联，请修复后重试");
+        }
         if self.storage_load_failed {
             return Err("无法读取云端存储配置，请检查本地文件");
         }
-        let path = self
-            .path
-            .as_ref()
-            .ok_or("找不到本地配置目录")?
-            .with_extension("s3.json");
+        let path = self.path.with_extension("s3.json");
         let old = index.map(|i| &self.storage[i]);
         if old.is_some_and(|s| s.demo) {
             return Err("无法修改内置演示配置");
@@ -120,8 +147,10 @@ impl Workspace {
     }
 
     pub fn save(&self) -> io::Result<()> {
-        let path = self.path.as_ref().ok_or(io::ErrorKind::NotFound)?;
-        Self::write_json(path, &self.entries[self.local_start..])
+        if self.load_failed {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Self::write_json(&self.path, &self.entries[self.local_start..])
     }
 
     fn write_json(path: &std::path::Path, data: &(impl Serialize + ?Sized)) -> io::Result<()> {

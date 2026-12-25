@@ -2,6 +2,16 @@
 use super::*;
 use remote::Objects;
 
+pub(super) type DeletePlan = Vec<(String, Origin, String)>;
+
+pub struct ConflictInfo<'a> {
+    pub key: &'a str,
+    pub local_exists: bool,
+    pub cloud_exists: bool,
+    pub allow_local: bool,
+    pub allow_cloud: bool,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Decision {
     Conflict {
@@ -10,19 +20,21 @@ pub(super) enum Decision {
         cloud: Option<(String, u64)>,
         choice: Option<Origin>,
     },
-    Deletes(Vec<(String, Origin, String)>),
+    Deletes(DeletePlan),
 }
 
 impl Binding {
-    pub fn conflict(&self) -> Option<(&str, bool, bool)> {
+    pub fn conflict(&self) -> Option<ConflictInfo<'_>> {
         match &self.decision {
             Some(Decision::Conflict {
                 key, local, cloud, ..
-            }) => Some((
+            }) => Some(ConflictInfo {
                 key,
-                local.is_some() && self.initial != Some(Origin::Cloud),
-                cloud.is_some() && self.initial != Some(Origin::Local),
-            )),
+                local_exists: local.is_some(),
+                cloud_exists: cloud.is_some(),
+                allow_local: local.is_some() && self.initial != Some(Origin::Cloud),
+                allow_cloud: cloud.is_some() && self.initial != Some(Origin::Local),
+            }),
             _ => None,
         }
     }
@@ -62,7 +74,7 @@ impl Binding {
         keys: &BTreeSet<String>,
         files: &BTreeSet<String>,
         objects: &Objects,
-    ) -> (BTreeSet<String>, Option<Decision>) {
+    ) -> (BTreeSet<String>, Option<DeletePlan>) {
         let mut plan = Vec::new();
         if self.initial.is_none() {
             for k in keys {
@@ -81,14 +93,25 @@ impl Binding {
                 }
             }
         }
+        if plan.is_empty() {
+            return (BTreeSet::new(), None);
+        }
         let keys = plan.iter().map(|(k, _, _)| k.clone()).collect();
+        let emptied = files.is_empty()
+            || objects.is_empty()
+            || (plan.iter().any(|(k, _, _)| !k.ends_with('/'))
+                && (files.iter().all(|k| k.ends_with('/'))
+                    || objects.keys().all(|k| k.ends_with('/'))));
         let review = match &self.approved {
-            Some(Decision::Deletes(old)) => !plan.is_empty() && old != &plan,
+            Some(Decision::Deletes(old)) => old != &plan,
             _ => {
-                plan.len() >= 10 || (plan.len() >= 3 && plan.len() * 10 >= self.versions.len() * 3)
+                !self.delete_review.is_empty()
+                    || emptied
+                    || plan.len() >= 10
+                    || (plan.len() >= 3 && plan.len() * 10 >= self.versions.len() * 3)
             }
         };
-        (keys, review.then_some(Decision::Deletes(plan)))
+        (keys, review.then_some(plan))
     }
 
     async fn resolve(
@@ -219,10 +242,22 @@ impl Binding {
                 .unwrap_or(0);
             self.pending.insert(k.clone(), (size, Status::Pending));
         }
-        let (deletes, mut review) = self.plan_deletes(&keys, &files, &objects);
+        let (deletes, review) = self.plan_deletes(&keys, &files, &objects);
+        // Freeze the plan before any ordinary writes can change its denominator.
+        // A separately approved conflict may still be resolved on its own.
+        if let Some(plan) = review {
+            if self.delete_review != plan {
+                self.delete_review = plan.clone();
+                *changed = true;
+            }
+            self.decision = Some(Decision::Deletes(plan));
+            if !matches!(self.approved, Some(Decision::Conflict { .. })) {
+                return Err(SyncError::ConfirmDeletes);
+            }
+        }
         let count = self.versions.len();
         self.versions.retain(|k, _| keys.contains(k));
-        *changed = count != self.versions.len();
+        *changed |= count != self.versions.len();
         let cache = self.local.join(snapshot::DIR);
         let io = Transfer {
             op,
@@ -243,12 +278,10 @@ impl Binding {
         );
         for (n, key) in order.enumerate() {
             control.reset();
-            if deletes.contains(key)
-                && let Some(decision) = review.take()
+            if self.decision.is_some()
+                && !matches!(&self.approved, Some(Decision::Conflict { key: reviewed, .. }) if key == reviewed)
             {
-                self.decision = Some(decision);
-                *current = None;
-                return Err(SyncError::ConfirmDeletes);
+                continue;
             }
             *current = Some(key.clone());
             report(n, keys.len(), key);
@@ -267,6 +300,7 @@ impl Binding {
                     return Ok(None);
                 }
                 if key.ends_with('/') {
+                    let mut tag = cloud.map_or_else(String::new, |c| c.0.clone());
                     if !exists {
                         if self.initial == Some(Origin::Local) {
                             return Err(CONFLICT);
@@ -276,12 +310,11 @@ impl Binding {
                         if self.initial == Some(Origin::Cloud) {
                             return Err(CONFLICT);
                         }
-                        op.create_dir(&object).await.map_err(remote)?;
+                        tag = op.create_marker(&object).await?;
                     }
-                    let tag = cloud.map_or("", |c| c.0.as_str());
                     return Ok(Some((
                         Version {
-                            etag: tag.into(),
+                            etag: tag,
                             digest: String::new(),
                             size: 0,
                             modified: None,
@@ -333,6 +366,13 @@ impl Binding {
         }
         *current = None;
         control.check()?;
+        if self.decision.is_some() {
+            return Err(SyncError::ConfirmDeletes);
+        }
+        if !self.delete_review.is_empty() {
+            self.delete_review.clear();
+            *changed = true;
+        }
         *changed |= self.initial.take().is_some();
         Ok(())
     }

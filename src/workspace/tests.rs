@@ -41,6 +41,7 @@ fn validates_names_per_section_and_reopens_saved_entries() {
         .unwrap();
     assert!(workspace.create(Kind::Project, "PAPER", "").is_err());
     workspace.create(Kind::Library, "Paper", "").unwrap();
+    drop(workspace);
     let restored = Workspace::load(path);
     assert_eq!(restored.count(Kind::Project), initial + 1);
     assert_eq!(restored.count(Kind::Library), initial + 1);
@@ -105,6 +106,7 @@ fn local_profiles_round_trip_without_demo_data() {
     workspace
         .update_storage(Some(initial), Some(storage))
         .unwrap();
+    drop(workspace);
     let mut restored = load();
     assert!(credentials::restore(&mut original).is_err());
     let mut saved = restored.storage[initial].clone();
@@ -116,6 +118,7 @@ fn local_profiles_round_trip_without_demo_data() {
     assert_eq!(restored.storage.len(), initial + 1);
     assert_eq!(restored.storage[initial].name, "Archive");
     restored.update_storage(Some(initial), None).unwrap();
+    drop(restored);
     assert!(credentials::restore(&mut saved).is_err());
     assert_eq!(load().storage.len(), initial);
     assert_eq!(
@@ -140,4 +143,50 @@ fn corrupt_storage_is_preserved() {
             .is_err()
     );
     assert_eq!(std::fs::read_to_string(config).unwrap(), "invalid");
+}
+
+#[test]
+fn workspace_lock_survives_atomic_save_and_releases_on_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let mut first = Workspace::open(path.clone()).unwrap();
+    first.create(Kind::Project, "A", "").unwrap();
+    let err = Workspace::open(path.clone()).err().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    drop(first);
+    let mut second = Workspace::open(path.clone()).unwrap();
+    second.create(Kind::Project, "B", "").unwrap();
+    drop(second);
+    let reopened = Workspace::open(path).unwrap();
+    let names: Vec<_> = reopened.entries[reopened.local_start..]
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(names, ["A", "B"]);
+}
+
+#[test]
+fn corrupt_workspace_protects_profiles_and_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let config = path.with_extension("s3.json");
+    let mut profile = Storage::test_profile("https://example.org").unwrap();
+    profile.profile_id = Some(uuid::Uuid::new_v4());
+    let saved = serde_json::to_vec(&[&profile]).unwrap();
+    fs::write(&path, "broken").unwrap();
+    fs::write(&config, &saved).unwrap();
+    let mut w = Workspace::open(path.clone()).unwrap();
+    let i = w.storage.len() - 1;
+    assert!(w.load_failed);
+    assert!(w.save().is_err());
+    profile.bucket = "other".into();
+    for change in [None, Some(profile)] {
+        assert!(
+            w.update_storage(Some(i), change)
+                .unwrap_err()
+                .contains("工作区")
+        );
+    }
+    assert_eq!(fs::read(config).unwrap(), saved);
+    assert_eq!(fs::read_to_string(path).unwrap(), "broken");
 }

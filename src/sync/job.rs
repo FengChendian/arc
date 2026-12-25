@@ -106,9 +106,22 @@ pub struct SyncJob {
 impl SyncJob {
     pub fn run(mut self, report: impl FnMut(usize, usize, &str)) -> Binding {
         if self.binding.detach {
-            let result = self.binding.disconnect(&self.storage, report);
+            let result = (|| {
+                if self.binding.is_drive()
+                    || self
+                        .binding
+                        .local
+                        .join(super::snapshot::DIR)
+                        .try_exists()
+                        .map_err(|_| super::LOCAL)?
+                {
+                    self.binding.detach_lock = Some(self.binding.lock_directory(true)?.into());
+                }
+                self.binding.disconnect(&self.storage, report)
+            })();
             self.binding.progress = None;
             if let Err(e) = result {
+                self.binding.detach_lock = None;
                 self.binding.detach = false;
                 self.binding.paused = true;
                 self.binding.fail(e.message());
@@ -213,6 +226,7 @@ impl Workspace {
                 return;
             }
             result.detach = false;
+            result.detach_lock = None;
             result.paused = true;
             result.fail("无法保存解绑设置，请重试");
             self.entries[index].binding = Some(result);
@@ -277,7 +291,7 @@ impl Binding {
         self.decision = None;
         let mut current = None;
         let mut changed = false;
-        let result = self.load_snapshot().and_then(|_| {
+        let result = self.load_snapshot().and_then(|_guard| {
             #[cfg(windows)]
             if let Some(id) = self.drive_id {
                 self.connect_drive(storage, id)?;
