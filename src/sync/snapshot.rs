@@ -73,19 +73,22 @@ impl Binding {
     }
 
     pub(super) fn lock_directory(&self, create: bool) -> Result<fs::File> {
-        let path = self.metadata_dir(create)?.join("sync.lock");
+        let cache = self.metadata_dir(create)?;
+        let path = cache.join("sync.lock");
         match fs::symlink_metadata(&path) {
             Ok(m) if !m.is_file() || is_link(&m) => return Err(UNSAFE),
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(WRITE.into()),
             _ => {}
         }
-        crate::workspace::lock_file(&path).map_err(|e| {
+        let guard = crate::workspace::lock_file(&path).map_err(|e| -> SyncError {
             if e.kind() == io::ErrorKind::WouldBlock {
                 "此目录正在由另一个同步任务使用".into()
             } else {
                 WRITE.into()
             }
-        })
+        })?;
+        super::local::commit::ensure_idle(&cache)?;
+        Ok(guard)
     }
 
     pub(super) fn snapshot_path(&self, create: bool) -> Result<PathBuf> {

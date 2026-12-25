@@ -1,8 +1,8 @@
 //! A drive uses the ordinary version journal, but never hashes or opens
 //! clean placeholders for data during a scan.
 mod placeholder;
-pub(super) use placeholder::placeholder;
 use placeholder::*;
+pub(super) use placeholder::{placeholder, state};
 mod provider;
 mod reconcile;
 pub(super) use reconcile::{mark_resolved, remove_clean};

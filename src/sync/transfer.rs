@@ -142,10 +142,7 @@ impl Transfer<'_> {
         self.control.check()?;
         let modified = fs::metadata(&temp).ok().and_then(|m| modified(&m));
         if let Some(old) = old {
-            if self.control.digest(path)? != old {
-                return Err(CONFLICT);
-            }
-            temp.persist(path).map_err(|_| LOCAL)?;
+            local::commit::verified(self.cache, path, self.control, &old)?.publish(temp)?;
         } else {
             temp.persist_noclobber(path).map_err(|_| LOCAL)?;
         }

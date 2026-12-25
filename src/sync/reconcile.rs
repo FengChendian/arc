@@ -186,15 +186,13 @@ impl Binding {
                 .map_err(remote)?;
         } else if key.ends_with('/') {
             fs::remove_dir(&path).map_err(|_| CONFLICT)?;
-        } else if self.is_drive() {
-            #[cfg(windows)]
-            drive::remove_clean(&path, key, &old.etag, recycle)?;
         } else {
-            if self.control.digest(&path)? != old.digest {
-                return Err(CONFLICT);
+            let cache = self.local.join(snapshot::DIR);
+            #[cfg(windows)]
+            if self.is_drive() {
+                return drive::remove_clean(&cache, &path, key, &old.etag, recycle);
             }
-            self.control.check()?;
-            recycle(&path)?;
+            local::commit::verified(&cache, &path, &self.control, &old.digest)?.recycle(recycle)?;
         }
         Ok(())
     }

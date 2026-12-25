@@ -76,7 +76,7 @@ pub(super) fn attributes(path: &Path) -> Result<File> {
         .map_err(|_| DRIVE_BUSY)
 }
 
-pub(super) fn state(file: &File) -> Result<u32> {
+pub(in crate::sync) fn state(file: &File) -> Result<u32> {
     let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
     let ok = unsafe {
         GetFileInformationByHandleEx(

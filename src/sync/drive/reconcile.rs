@@ -56,6 +56,7 @@ async fn push(
 }
 
 pub(in crate::sync) fn remove_clean(
+    cache: &Path,
     path: &Path,
     key: &str,
     base: &str,
@@ -75,8 +76,7 @@ pub(in crate::sync) fn remove_clean(
         return Err(CONFLICT);
     }
     if state(&file)? & CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK == 0 {
-        drop(file);
-        return recycle(path);
+        return local::commit::stage(cache, path, file)?.recycle(recycle);
     }
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     if unsafe {

@@ -7,6 +7,7 @@ use std::{
 };
 use support::*;
 mod binding;
+mod commit;
 mod conflict;
 #[cfg(windows)]
 mod drive;

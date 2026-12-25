@@ -2,6 +2,8 @@ use super::{LOCAL, Result, UNSAFE};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fs, io::Read, path::Path, time::SystemTime};
 
+pub(super) mod commit;
+
 pub fn modified(meta: &fs::Metadata) -> Option<SystemTime> {
     meta.modified()
         .ok()
