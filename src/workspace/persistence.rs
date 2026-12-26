@@ -30,7 +30,16 @@ impl Workspace {
             "workspace.json"
         };
         let dir = dirs::data_local_dir().ok_or(io::ErrorKind::NotFound)?;
-        Self::open(dir.join("ArcSync").join(file))
+        let mut workspace = Self::open(dir.join("ArcSync").join(file))?;
+        workspace.hide_legacy_unbound();
+        Ok(workspace)
+    }
+
+    pub(super) fn hide_legacy_unbound(&mut self) {
+        self.legacy_unbound.extend(
+            self.entries
+                .extract_if(self.local_start.., |entry| entry.binding.is_none()),
+        );
     }
 
     #[cfg(test)]
@@ -62,6 +71,7 @@ impl Workspace {
             storage_load_failed: storage.is_err(),
             storage: storage.unwrap_or_default(),
             entries: Vec::new(),
+            legacy_unbound: Vec::new(),
             local_start: 0,
             task: None,
             load_failed: result.is_err(),
@@ -150,7 +160,11 @@ impl Workspace {
         if self.load_failed {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Self::write_json(&self.path, &self.entries[self.local_start..])
+        let entries: Vec<_> = self.entries[self.local_start..]
+            .iter()
+            .chain(&self.legacy_unbound)
+            .collect();
+        Self::write_json(&self.path, &entries)
     }
 
     fn write_json(path: &std::path::Path, data: &(impl Serialize + ?Sized)) -> io::Result<()> {

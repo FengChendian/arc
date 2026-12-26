@@ -105,6 +105,7 @@ enum Check {
     Full,
     Local,
     ConnectOnly(String),
+    Detach { retry: bool },
 }
 
 pub struct SyncJob {
@@ -114,8 +115,12 @@ pub struct SyncJob {
 }
 
 impl SyncJob {
+    pub fn drive_id(&self) -> uuid::Uuid {
+        self.binding.drive_id
+    }
+
     pub fn run(mut self, report: impl FnMut(usize, usize, &str)) -> Binding {
-        if self.binding.detach {
+        if let Check::Detach { retry } = self.check {
             let result = (|| {
                 if self.binding.tracks.values().any(|t| {
                     t.blocked.is_some()
@@ -126,12 +131,13 @@ impl SyncJob {
                     return Err(SyncError::Message("请先处理未完成的写入和冲突，再解除绑定"));
                 }
                 self.binding.detach_lock = Some(self.binding.lock_directory(true)?.into());
-                self.binding.disconnect(&self.storage, report)
+                self.binding.disconnect()
             })();
             self.binding.progress = None;
             if let Err(e) = result {
                 self.binding.detach_lock = None;
-                self.binding.detach = false;
+                // A previous attempt may already have removed the placeholders.
+                self.binding.detach = retry;
                 self.binding.paused = true;
                 self.binding.fail(e.message());
             }
@@ -161,6 +167,12 @@ impl SyncJob {
 }
 
 impl Workspace {
+    // Removing an entry shifts the indices held by other in-flight jobs and dialogs.
+    pub fn binding_index(&self, id: uuid::Uuid) -> Option<usize> {
+        self.bindings()
+            .find_map(|(i, b)| (b.drive_id == id).then_some(i))
+    }
+
     pub fn begin_drive_check(&mut self, index: usize) -> Option<SyncJob> {
         let binding = self.entries.get(index)?.binding.as_ref()?;
         let now = Instant::now();
@@ -180,26 +192,36 @@ impl Workspace {
     }
 
     pub fn begin_detach(&mut self, index: usize) -> Option<SyncJob> {
-        let b = self.entries.get(index)?.binding.as_ref()?;
+        let b = self.entries.get_mut(index)?.binding.as_mut()?;
         if b.progress.is_some() {
             return None;
         }
-        let storage = self.profile(b.storage_id).cloned().unwrap_or_default();
+        // Persist intent before Windows removes placeholders. A crash or failed
+        // final save must never turn those removals into remote deletions.
+        let retry = b.detach;
+        if !retry {
+            b.detach = true;
+            if self.save().is_err() {
+                let b = self.entries[index].binding.as_mut()?;
+                b.detach = false;
+                b.fail("无法保存解绑设置，请重试");
+                return None;
+            }
+        }
         let binding = self.entries[index].binding.as_mut()?;
-        binding.detach = true;
         let worker = binding.start_job();
         #[cfg(windows)]
         binding.connection.take();
         Some(SyncJob {
             binding: worker,
-            storage,
-            check: Check::Full,
+            storage: Storage::default(),
+            check: Check::Detach { retry },
         })
     }
 
     pub fn begin_sync(&mut self, index: usize) -> Option<SyncJob> {
         let binding = self.entries.get(index)?.binding.as_ref()?;
-        if binding.progress.is_some() {
+        if binding.progress.is_some() || binding.detach {
             return None;
         }
         let profile = self.profile(binding.storage_id).cloned();
@@ -264,30 +286,30 @@ impl Workspace {
         }
     }
 
-    pub fn finish_sync(&mut self, index: usize, mut result: Binding) {
-        if result.detach {
-            self.entries[index].binding = None;
+    pub fn finish_sync(&mut self, index: usize, mut result: Binding) -> bool {
+        if result.detach && result.error.is_none() {
+            let mut entry = self.entries.remove(index);
             if self.save().is_ok() {
-                self.entries[index].files.clear();
                 if let Ok(path) = result.snapshot_path(false) {
                     let _ = std::fs::rename(
                         &path,
                         path.with_file_name(format!("versions-{}.json", uuid::Uuid::new_v4())),
                     );
                 }
-                return;
+                return true;
             }
-            result.detach = false;
             result.detach_lock = None;
             result.paused = true;
             result.fail("无法保存解绑设置，请重试");
-            self.entries[index].binding = Some(result);
-            return;
+            entry.binding = Some(result);
+            self.entries.insert(index, entry);
+            return false;
         }
         let entry = &mut self.entries[index];
         let binding = entry.binding.as_mut().unwrap();
-        let initial_changed =
-            binding.initializing != result.initializing || binding.paused != result.paused;
+        let initial_changed = binding.initializing != result.initializing
+            || binding.paused != result.paused
+            || binding.detach != result.detach;
         // The user can edit the next run while the current transfer is in flight.
         result.schedule = binding.schedule;
         result.settings_error = binding.settings_error;
@@ -300,6 +322,7 @@ impl Workspace {
                 .unwrap()
                 .fail("同步记录保存失败，请检查磁盘空间和写入权限");
         }
+        false
     }
 }
 

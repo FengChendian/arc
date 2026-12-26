@@ -165,6 +165,7 @@ impl MainApp {
             true if binding.detaching() => "正在解绑…",
             true if binding.stopping() => "正在停止…",
             true => "正在检查…",
+            false if binding.detaching() => "等待解绑",
             false if binding.paused => "继续同步",
             false if binding.error.is_some() => "重试",
             false => "立即检查",
@@ -229,13 +230,15 @@ impl MainApp {
                             .primary()
                             .label(label)
                             .loading(running)
-                            .disabled(running)
+                            .disabled(running || binding.detaching())
                             .on_click(cx.listener(move |app, _, _, cx| app.sync_entry(index, cx))),
                     ),
             )
             .child(self.sync_actions(index,binding,cx))
             .when_some(binding.progress.as_ref(), |panel, progress| {
-                let message = if progress.total == 0 {
+                let message = if binding.detaching() {
+                    "正在解除绑定…".into()
+                } else if progress.total == 0 {
                     "正在检查同步盘…".into()
                 } else {
                     format!(
@@ -248,8 +251,8 @@ impl MainApp {
                     panel.child(div().text_xs().child(format!("当前文件 {:.2} / {:.2} MiB  ·  {:.2} MiB/s  ·  预计剩余 {seconds} 秒",done as f64/1048576.,total as f64/1048576.,bps as f64/1048576.)))
                 })
             })
-            .when(binding.paused && !running,|panel|panel.child("自动任务已暂停，点击「继续同步」恢复。"))
-            .when(!binding.paused, |panel| panel.child(
+            .when(binding.paused && !running && !binding.detaching(),|panel|panel.child("自动任务已暂停，点击「继续同步」恢复。"))
+            .when(!binding.paused && !binding.detaching(), |panel| panel.child(
                 div().text_xs().text_color(cx.theme().muted_foreground)
                     .child("同步盘 · 保存后自动上传，删除会双向同步。关闭定期检查后，启动时仍会检查云端，也可点击「立即检查」。")
             ))
@@ -431,11 +434,11 @@ impl MainApp {
             .detach();
             return;
         }
-        let Some(selected) = self.workspace.entries[index]
-            .binding
-            .as_ref()
-            .and_then(|b| b.resolution(&key, choice))
-        else {
+        let Some(binding) = &self.workspace.entries[index].binding else {
+            return;
+        };
+        let id = binding.drive_id;
+        let Some(selected) = binding.resolution(&key, choice) else {
             return;
         };
         let owner = cx.weak_entity();
@@ -461,11 +464,12 @@ impl MainApp {
                 .child(note)
                 .on_ok(move |_, _, cx| {
                     _ = owner.update(cx, |app, cx| {
-                        if let Some(b) = app
-                            .workspace
-                            .entries
-                            .get_mut(index)
-                            .and_then(|e| e.binding.as_mut())
+                        if let Some(index) = app.workspace.binding_index(id)
+                            && let Some(b) = app
+                                .workspace
+                                .entries
+                                .get_mut(index)
+                                .and_then(|e| e.binding.as_mut())
                             && b.choose(selected.clone())
                         {
                             app.sync_entry(index, cx)
@@ -489,6 +493,7 @@ impl MainApp {
         let Some(b) = &self.workspace.entries[index].binding else {
             return;
         };
+        let id = b.drive_id;
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(b.excludes.clone())
@@ -507,6 +512,7 @@ impl MainApp {
                 .on_ok(move |_,window,cx|{
                     let text=field.read(cx).value().trim().to_owned();
                     let result=owner.update(cx,|app,cx|{
+                        let Some(index) = app.workspace.binding_index(id) else { return Ok(()) };
                         let saved=app.workspace.set_excludes(index,text);
                         cx.notify();saved
                     });
@@ -518,18 +524,66 @@ impl MainApp {
     }
     fn confirm_detach(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let owner = cx.weak_entity();
-        let title = format!("解除「{}」的同步绑定？", self.workspace.entries[index].name);
-        window.open_alert_dialog(cx,move |dialog,_,_|{
-            let owner=owner.clone();
-            dialog.centered().confirm().title(title.clone())
-                .child("保留项目和两端文件，停止后续同步。同步盘会先下载所有占位文件再注销，请确保有足够的本地空间。")
-                .on_ok(move |_,_,cx|{
-                    _=owner.update(cx,|app,cx|{
-                        let job=app.workspace.begin_detach(index);
-                        app.run_job(index,job,cx);
-                    });
+        let entry = &self.workspace.entries[index];
+        let Some(binding) = &entry.binding else {
+            return;
+        };
+        let id = binding.drive_id;
+        let title = format!("解除「{}」的同步绑定？", entry.name);
+        let note = format!(
+            "解绑后将从{}列表中移除「{}」。云端文件和本地完整文件会保留。仅在线的文件将移除本地占位，不会下载。",
+            entry.kind.label(),
+            entry.name
+        );
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let owner = owner.clone();
+            dialog
+                .centered()
+                .confirm()
+                .title(title.clone())
+                .child(note.clone())
+                .on_ok(move |_, window, cx| {
+                    _ = owner.update(cx, |app, cx| app.detach_entry(id, window, cx));
                     true
                 })
         });
+    }
+
+    fn detach_entry(&mut self, id: uuid::Uuid, window: &Window, cx: &mut Context<Self>) {
+        let Some(index) = self.workspace.binding_index(id) else {
+            return;
+        };
+        let job = self.workspace.begin_detach(index);
+        cx.notify();
+        let Some(job) = job else { return };
+        cx.spawn_in(window, async move |app, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { job.run(|_, _, _| {}) })
+                .await;
+            _ = app.update_in(cx, |app, window, cx| {
+                let Some(index) = app.workspace.binding_index(id) else {
+                    return;
+                };
+                let kind = app.workspace.entries[index].kind;
+                if app.workspace.finish_sync(index, result) {
+                    if let Some((i, _)) = &mut app.interval_editor {
+                        if *i == index {
+                            app.interval_editor = None;
+                        } else if *i > index {
+                            *i -= 1;
+                        }
+                    }
+                    let route = app.route.after_removal(index, kind);
+                    if matches!(route, Route::EntryDetail(_)) {
+                        app.route = route;
+                    } else {
+                        app.navigate(route, window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }

@@ -4,6 +4,23 @@ use crate::cloud::credentials;
 use std::fs;
 
 #[test]
+fn legacy_detached_projects_are_hidden_without_losing_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let mut w = Workspace::load(Some(path.clone()));
+    let initial = w.count(Kind::Project);
+    w.create(Kind::Project, "Old", "Original description")
+        .unwrap();
+    w.hide_legacy_unbound();
+    assert_eq!(w.count(Kind::Project), initial);
+    assert!(w.validate_name(Kind::Project, "Old").is_ok());
+    w.save().unwrap();
+    let saved: Vec<Entry> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].description, "Original description");
+}
+
+#[test]
 #[cfg(feature = "demo")]
 fn only_projects_show_sync_tasks() {
     let dir = tempfile::tempdir().unwrap();

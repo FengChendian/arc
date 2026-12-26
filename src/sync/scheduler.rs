@@ -17,8 +17,8 @@ impl Binding {
                 .is_none_or(|last| now.duration_since(last) >= self.schedule.interval())
     }
 
-      pub(super) fn drive_due(&self, now: Instant) -> bool {
-        if self.paused || self.progress.is_some() {
+    pub(super) fn drive_due(&self, now: Instant) -> bool {
+        if self.paused || self.detach || self.progress.is_some() {
             return false;
         }
         if self.last_attempt.is_none() {

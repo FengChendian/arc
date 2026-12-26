@@ -358,15 +358,101 @@ fn failed_conditional_read_does_not_publish_bytes_and_can_retry() {
 }
 
 #[test]
+fn detach_removes_only_the_target_while_other_jobs_are_running() {
+    let config = tempfile::tempdir().unwrap();
+    let file = config.path().join("workspace.json");
+    let mut w = Workspace::load(Some(file.clone()));
+    let first = w.entries.len();
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let (storage, bucket) = seeded(&[]);
+    for (name, dir) in ["first", "second"].into_iter().zip(&dirs) {
+        let b = Binding::prepare(&storage, "docs", dir.path(), &[]).unwrap();
+        w.add_entry(Kind::Project, name, "", Some(b)).unwrap();
+    }
+    let id = w.entries[first + 1].binding.as_ref().unwrap().drive_id;
+    bucket.lock().unwrap().requests.clear();
+    let a = w.begin_detach(first).unwrap();
+    let b = w.begin_detach(first + 1).unwrap();
+    assert!(w.finish_sync(first, a.run(|_, _, _| {})));
+    assert_eq!(w.binding_index(id), Some(first));
+    assert_eq!(w.entries[first].name, "second");
+    assert!(w.finish_sync(w.binding_index(id).unwrap(), b.run(|_, _, _| {})));
+    assert_eq!(w.entries.len(), first);
+    drop(w);
+    assert_eq!(Workspace::load(Some(file)).entries.len(), first);
+    assert!(bucket.lock().unwrap().requests.is_empty());
+}
+
+#[test]
+fn interrupted_detach_can_only_retry_after_reopening() {
+    let config = tempfile::tempdir().unwrap();
+    let file = config.path().join("workspace.json");
+    let saved = config.path().join("saved.json");
+    let mut w = Workspace::load(Some(file.clone()));
+    let i = w.entries.len();
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, bucket) = seeded(&[]);
+    let b = Binding::prepare(&storage, "docs", dir.path(), &[]).unwrap();
+    w.add_entry(Kind::Project, "drive", "", Some(b)).unwrap();
+    bucket.lock().unwrap().requests.clear();
+    let result = w.begin_detach(i).unwrap().run(|_, _, _| {});
+    assert_eq!(result.error, None);
+    fs::rename(&file, &saved).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert!(!w.finish_sync(i, result));
+    assert_eq!(w.entries[i].name, "drive");
+    assert!(w.entries[i].binding.as_ref().unwrap().paused);
+    drop(w);
+    let mut w = Workspace::load(Some(saved));
+    w.storage.push(storage);
+    assert!(w.drives_due().is_empty());
+    assert!(w.begin_sync(i).is_none());
+    let guard = w.entries[i]
+        .binding
+        .as_ref()
+        .unwrap()
+        .lock_directory(true)
+        .unwrap();
+    let blocked = w.begin_detach(i).unwrap().run(|_, _, _| {});
+    assert!(!w.finish_sync(i, blocked));
+    assert!(w.begin_sync(i).is_none());
+    drop(guard);
+    let retry = w.begin_detach(i).unwrap().run(|_, _, _| {});
+    assert!(w.finish_sync(i, retry));
+    assert!(bucket.lock().unwrap().requests.is_empty());
+}
+
+#[test]
 #[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
-fn detach_hydrates_files_before_unregistering() {
-    let (storage, _bucket) = seeded(&[("sub/a", "hello")]);
-    let (dir, mut b) = join(&storage);
+fn detach_keeps_local_data_without_downloading_online_files() {
+    let (storage, bucket) = seeded(&[("sub/a", "hello"), ("sub/b", "online")]);
+    let (dir, b) = join(&storage);
+    let path = dir.path().join("sub/a");
+    assert_eq!(fs::read(&path).unwrap(), b"hello");
+    fs::write(dir.path().join("local"), b"unsynced").unwrap();
     assert!(crate::sync::drive::directory_synced(
         &dir.path().join("sub")
     ));
-    b.disconnect(&storage, |_, _, _| {}).unwrap();
-    let path = dir.0.path().join("sub/a");
+    let config = tempfile::tempdir().unwrap();
+    let file = config.path().join("workspace.json");
+    let mut w = Workspace::load(Some(file.clone()));
+    let i = w.entries.len();
+    w.add_entry(Kind::Project, "drive", "", Some(b)).unwrap();
+    bucket.lock().unwrap().requests.clear();
+    let result = w
+        .begin_detach(i)
+        .unwrap()
+        .run(|_, _, _| panic!("unexpected transfer"));
+    assert_eq!(result.error, None);
+    assert!(w.finish_sync(i, result));
+    assert_eq!(w.entries.len(), i);
+    assert!(w.validate_name(Kind::Project, "drive").is_ok());
+    drop(w);
+    assert_eq!(Workspace::load(Some(file)).entries.len(), i);
+    assert!(bucket.lock().unwrap().requests.is_empty());
+    assert!(!dir.path().join("sub/b").try_exists().unwrap());
+    assert_eq!(fs::read(dir.path().join("local")).unwrap(), b"unsynced");
+    assert!(!dir.path().join(".arcsync/versions.json").exists());
     assert!(!crate::sync::drive::placeholder(&path).unwrap());
     assert!(!crate::sync::drive::directory_synced(
         &dir.path().join("sub")

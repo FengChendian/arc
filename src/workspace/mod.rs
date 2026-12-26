@@ -35,6 +35,9 @@ pub struct Workspace {
     pub storage: Vec<Storage>,
     storage_load_failed: bool,
     pub entries: Vec<Entry>,
+    // Older versions saved detached entries without a binding. Preserve their
+    // metadata on disk without listing them or reserving their names.
+    legacy_unbound: Vec<Entry>,
     // Built-in entries precede the persisted entries and never go to disk.
     local_start: usize,
     pub task: Option<SyncTask>,

@@ -42,6 +42,10 @@ impl Workspace {
                 if binding.error.is_none() {
                     binding.error = binding.review_message();
                 }
+                if binding.detach {
+                    binding.paused = true;
+                    binding.error = Some("上次解绑未完成，请重新解除绑定".into());
+                }
                 entry.files = binding.files();
             }
         }

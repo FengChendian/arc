@@ -291,6 +291,7 @@ pub(super) fn mark_directory(path: &Path) -> Result<()> {
     check(hr, DRIVE_BUSY)
 }
 
+#[cfg(test)]
 pub(super) fn revert_directory(path: &Path) -> Result<()> {
     if directory_status(&attributes(path)?)?.is_some() {
         let dir = directory_handle(path)?;

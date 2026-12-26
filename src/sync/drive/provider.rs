@@ -62,7 +62,10 @@ impl Drop for Connection {
     }
 }
 
-pub(super) fn ensure_filter(path: &Path, id: Uuid) -> Result<()> {
+fn registered_filter(path: &Path, id: Uuid) -> Result<bool> {
+    use windows_sys::Win32::Foundation::{
+        ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT, ERROR_NOT_A_CLOUD_SYNC_ROOT,
+    };
     let root = wide(path);
     let identity = id.as_bytes();
     // Never use REGISTER_FLAG_UPDATE: an unrelated provider may own this path.
@@ -84,7 +87,24 @@ pub(super) fn ensure_filter(path: &Path, id: Uuid) -> Result<()> {
         if info.SyncRootIdentityLength != 16 || &bytes[start..start + 16] != identity {
             return Err("此文件夹已属于其他同步盘，请选择独立的文件夹".into());
         }
-    } else {
+        return Ok(true);
+    }
+    if [
+        ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT,
+        ERROR_NOT_A_CLOUD_SYNC_ROOT,
+    ]
+    .into_iter()
+    .any(|code| hr == windows::core::HRESULT::from_win32(code).0)
+    {
+        return Ok(false);
+    }
+    Err("无法确认同步目录的注册信息".into())
+}
+
+pub(super) fn ensure_filter(path: &Path, id: Uuid) -> Result<()> {
+    if !registered_filter(path, id)? {
+        let root = wide(path);
+        let identity = id.as_bytes();
         let registration = CF_SYNC_REGISTRATION {
             StructSize: size_of::<CF_SYNC_REGISTRATION>() as u32,
             ProviderName: windows_sys::core::w!("Arc"),
@@ -380,77 +400,16 @@ fn transfer(op: &CF_OPERATION_INFO, offset: i64, length: i64, data: Option<&[u8]
 }
 
 impl Binding {
-    pub(in crate::sync) fn release_drive(
-        &mut self,
-        storage: &Storage,
-        id: Uuid,
-        mut report: impl FnMut(usize, usize, &str),
-    ) -> Result<()> {
-        // Re-open by ID, never unregister a different provider's root.
+    pub(in crate::sync) fn release_drive(&mut self) -> Result<()> {
         self.connection.take();
-        self.connect_drive(storage, id)?;
-        let tree = local::walk(
-            &self.local,
-            placeholder,
-            &local::Rules::parse("")?,
-            &self.control,
-        )?;
-        let files = tree.files;
-        for (index, key) in files.iter().enumerate() {
-            report(index, files.len(), key);
-            let path = self.local.join(key);
-            if !placeholder(&path)? {
-                continue;
-            }
-            let handle = attributes(&path)?;
-            if handle.metadata().map_err(|_| LOCAL)?.len() > 0 {
-                check(
-                    unsafe {
-                        CfHydratePlaceholder(
-                            handle.as_raw_handle(),
-                            0,
-                            -1,
-                            CF_HYDRATE_FLAG_NONE,
-                            null_mut(),
-                        )
-                    },
-                    "解绑前下载失败，已保留绑定".into(),
-                )?;
-            }
-            if state(&handle)? & CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK != 0 {
-                return Err(DRIVE_BUSY);
-            }
+        // Windows keeps fully hydrated files and drops online-only placeholders.
+        // Reverting individual files first would request their contents.
+        if !registered_filter(&self.local, self.drive_id)? {
+            return Ok(());
         }
-        // All data is available locally before converting the first file.
-        for key in files {
-            let path = self.local.join(key);
-            if !placeholder(&path)? {
-                continue;
-            }
-            let mut handle = null_mut();
-            check(
-                unsafe {
-                    CfOpenFileWithOplock(
-                        wide(&path).as_ptr(),
-                        CF_OPEN_FILE_FLAG_EXCLUSIVE | CF_OPEN_FILE_FLAG_WRITE_ACCESS,
-                        &mut handle,
-                    )
-                },
-                DRIVE_BUSY,
-            )?;
-            let handle = Exclusive(handle);
-            check(
-                unsafe { CfRevertPlaceholder(handle.0, CF_REVERT_FLAG_NONE, null_mut()) },
-                DRIVE_BUSY,
-            )?;
-        }
-        for dir in tree.dirs.into_iter().rev() {
-            revert_directory(&self.local.join(dir.trim_end_matches('/')))?;
-        }
-        self.connection.take();
         // Manager::Unregister also removes the underlying cloud filter.
         if shell::visible(&self.local)
-            && shell::unregister(&self.local, id)
+            && shell::unregister(&self.local, self.drive_id)
                 .map_err(|_| "无法注销资源管理器同步目录，请关闭占用的文件后重试")?
         {
             return Ok(());

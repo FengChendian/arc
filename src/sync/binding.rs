@@ -7,7 +7,7 @@ fn same_endpoint(a: &str, b: &str) -> bool {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Binding {
-    pub(super) drive_id: Uuid,
+    pub(crate) drive_id: Uuid,
     #[cfg(windows)]
     #[serde(skip)]
     pub(super) connection: Option<std::sync::Arc<drive::Connection>>,
@@ -54,7 +54,7 @@ pub struct Binding {
     pub(super) decision: Option<history::Decision>,
     #[serde(skip)]
     pub(super) detach_lock: Option<std::sync::Arc<fs::File>>,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) detach: bool,
 }
 
@@ -255,17 +255,13 @@ impl Binding {
         self
     }
 
-    pub(super) fn disconnect(
-        &mut self,
-        _storage: &Storage,
-        _report: impl FnMut(usize, usize, &str),
-    ) -> Result<()> {
+    pub(super) fn disconnect(&mut self) -> Result<()> {
         #[cfg(windows)]
         {
             if self.local.canonicalize().map_err(|_| LOCAL)? != self.local {
                 return Err(UNSAFE);
             }
-            self.release_drive(_storage, self.drive_id, _report)?;
+            self.release_drive()?;
         }
         Ok(())
     }

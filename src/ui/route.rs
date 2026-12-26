@@ -13,6 +13,16 @@ pub enum Route {
     Settings,
 }
 
+impl Route {
+    pub(super) fn after_removal(self, index: usize, kind: Kind) -> Self {
+        match self {
+            Self::EntryDetail(i) if i == index => Self::Home(kind),
+            Self::EntryDetail(i) if i > index => Self::EntryDetail(i - 1),
+            _ => self,
+        }
+    }
+}
+
 impl Kind {
     pub(super) fn label(self) -> &'static str {
         match self {
@@ -97,6 +107,15 @@ impl Workspace {
 mod tests {
     use super::*;
     use crate::workspace::Entry;
+
+    #[test]
+    fn detach_returns_to_the_list_or_preserves_the_current_entry() {
+        let remove = |route: Route| route.after_removal(1, Kind::Project);
+        assert_eq!(remove(Route::EntryDetail(1)), Route::Home(Kind::Project));
+        assert_eq!(remove(Route::EntryDetail(2)), Route::EntryDetail(1));
+        assert_eq!(remove(Route::EntryDetail(0)), Route::EntryDetail(0));
+        assert_eq!(remove(Route::Tasks), Route::Tasks);
+    }
 
     #[test]
     fn details_keep_their_parent_navigation() {

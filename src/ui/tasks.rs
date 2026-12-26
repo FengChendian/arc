@@ -25,7 +25,7 @@ impl MainApp {
                     .update(cx, |app, cx| {
                         for index in app.workspace.drives_due() {
                             let job = app.workspace.begin_drive_check(index);
-                            app.run_job(index, job, cx);
+                            app.run_job(job, cx);
                         }
                     })
                     .is_err()
@@ -42,19 +42,15 @@ impl MainApp {
 
     pub(super) fn sync_entry(&mut self, index: usize, cx: &mut Context<Self>) {
         let job = self.workspace.begin_sync(index);
-        self.run_job(index, job, cx);
+        self.run_job(job, cx);
     }
 
-    pub(super) fn run_job(
-        &mut self,
-        index: usize,
-        job: Option<sync::SyncJob>,
-        cx: &mut Context<Self>,
-    ) {
+    fn run_job(&mut self, job: Option<sync::SyncJob>, cx: &mut Context<Self>) {
         let Some(job) = job else {
             cx.notify();
             return;
         };
+        let id = job.drive_id();
         let (report, mut rx) = sync::progress_channel();
         let task = cx
             .background_executor()
@@ -73,7 +69,9 @@ impl MainApp {
                     .unwrap_or(false)
                     .then(|| rx.borrow_and_update().clone());
                 _ = app.update(cx, |app, cx| {
-                    if let Some(progress) = progress {
+                    if let Some(progress) = progress
+                        && let Some(index) = app.workspace.binding_index(id)
+                    {
                         app.workspace.update_sync_progress(index, progress);
                     }
                     cx.notify();
@@ -81,7 +79,9 @@ impl MainApp {
             }
             let result = task.await;
             _ = app.update(cx, |app, cx| {
-                app.workspace.finish_sync(index, result);
+                if let Some(index) = app.workspace.binding_index(id) {
+                    app.workspace.finish_sync(index, result);
+                }
                 cx.notify();
             });
         })
