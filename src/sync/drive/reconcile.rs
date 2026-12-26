@@ -229,7 +229,7 @@ impl Binding {
             .or_else(|| original.map(|p| p.identity.etag.as_str()))
             .or_else(|| previous.map(|v| v.etag.as_str()));
 
-        if self.initializing && cloud.is_none() {
+        if self.initializing_from_cloud() && cloud.is_none() {
             return Err(CONFLICT);
         }
         // A timestamp change or a replacement with identical bytes is not a local edit.
@@ -250,7 +250,11 @@ impl Binding {
             key,
             &path,
             cloud,
-            if self.initializing { None } else { base },
+            if self.initializing_from_cloud() {
+                None
+            } else {
+                base
+            },
             previous,
         )
         .await

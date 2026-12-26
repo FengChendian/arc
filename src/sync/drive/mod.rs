@@ -28,7 +28,10 @@ fn wide(path: &Path) -> Vec<u16> {
 
 pub(super) fn validate_root(path: &Path) -> Result<()> {
     use std::path::{Component, Prefix};
-    const REQUIRED: &str = "请选择本机 NTFS 卷上的空文件夹";
+    const REQUIRED: &str = "请选择本机 NTFS 卷上的文件夹";
+    if path.parent().is_none() {
+        return Err(REQUIRED.into());
+    }
     if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
     {
         return Err(REQUIRED.into());
@@ -65,7 +68,7 @@ pub(super) fn validate_root(path: &Path) -> Result<()> {
         )
     } >= 0
     {
-        return Err("此文件夹已属于其他同步盘，请选择独立的空文件夹".into());
+        return Err("此文件夹已属于其他同步盘，请选择独立的文件夹".into());
     }
     Ok(())
 }

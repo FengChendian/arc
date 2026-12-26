@@ -55,6 +55,36 @@ impl Session {
             storage,
         })
     }
+    pub async fn prepare_directory(&self, prefix: &str, source: Origin) -> Result<()> {
+        // A zero-byte prefix marker alone represents an empty S3 folder.
+        // Look past it, including children that sync rules would normally hide.
+        let mut listing = self
+            .lister_with(prefix)
+            .recursive(true)
+            .limit(2)
+            .await
+            .map_err(remote)?;
+        let mut marker = false;
+        while let Some(item) = listing.next().await {
+            let item = item.map_err(remote)?;
+            let key = item.path().strip_prefix(prefix).ok_or(UNSAFE)?;
+            if source == Origin::Cloud {
+                return Ok(());
+            }
+            if !key.is_empty() {
+                return Err("云端文件夹不为空，请选择空文件夹或新建文件夹".into());
+            }
+            marker = true;
+        }
+        if source == Origin::Cloud {
+            return Err("云端目录不存在，请刷新后重新选择".into());
+        }
+        if !marker {
+            self.create_marker(prefix).await?;
+        }
+        Ok(())
+    }
+
     // Operator::create_dir writes unconditionally and write_with rejects trailing
     // slashes. Use the same S3 service writer, with a create-only precondition.
     pub async fn create_marker(&self, path: &str) -> Result<String> {

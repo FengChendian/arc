@@ -52,8 +52,9 @@ impl SyncSchedule {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Origin {
+    #[default]
     Cloud,
     Local,
 }

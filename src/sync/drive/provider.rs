@@ -78,7 +78,7 @@ pub(super) fn ensure_filter(path: &Path, id: Uuid) -> Result<()> {
         let bytes =
             unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), size_of_val(&buf)) };
         if info.SyncRootIdentityLength != 16 || &bytes[start..start + 16] != identity {
-            return Err("此文件夹已属于其他同步盘，请选择独立的空文件夹".into());
+            return Err("此文件夹已属于其他同步盘，请选择独立的文件夹".into());
         }
     } else {
         let registration = CF_SYNC_REGISTRATION {

@@ -229,7 +229,7 @@ impl Binding {
                     if !exists {
                         fs::create_dir_all(&path).map_err(|_| LOCAL)?;
                     } else if cloud.is_none() {
-                        if self.initializing {
+                        if self.initializing_from_cloud() {
                             return Err(CONFLICT);
                         }
                         tag = op.create_marker(&object).await?;

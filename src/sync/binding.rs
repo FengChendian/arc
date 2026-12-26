@@ -16,6 +16,8 @@ pub struct Binding {
     pub local: PathBuf,
     #[serde(default)]
     pub(super) initializing: bool,
+    #[serde(default)]
+    pub(super) initial_source: Origin,
     #[serde(flatten)]
     pub schedule: SyncSchedule,
     #[serde(skip)]
@@ -96,7 +98,14 @@ impl Binding {
         local: &Path,
         reserved: &[PathBuf],
     ) -> Result<Self> {
-        Self::prepare_filtered(storage, directory, local, reserved, String::new())
+        Self::prepare_filtered(
+            storage,
+            directory,
+            local,
+            reserved,
+            String::new(),
+            Origin::Cloud,
+        )
     }
     pub fn prepare_filtered(
         storage: &Storage,
@@ -104,8 +113,9 @@ impl Binding {
         local: &Path,
         reserved: &[PathBuf],
         excludes: String,
+        initial_source: Origin,
     ) -> Result<Self> {
-        local::Rules::parse(&excludes)?;
+        let rules = local::Rules::parse(&excludes)?;
         if !valid_component(directory) {
             return Err("请选择或输入有效的一级云端目录名".into());
         }
@@ -132,30 +142,28 @@ impl Binding {
         }
         #[cfg(windows)]
         drive::validate_root(&local)?;
-        for item in fs::read_dir(&local).map_err(|_| LOCAL)? {
-            let item = item.map_err(|_| LOCAL)?;
-            let meta = fs::symlink_metadata(item.path()).map_err(|_| LOCAL)?;
-            if !snapshot::reserved(&item.file_name().to_string_lossy())
-                || !meta.is_dir()
-                || local::is_link(&meta)
-            {
-                return Err("同步盘需要本机 NTFS 空文件夹".into());
+        match initial_source {
+            Origin::Cloud => {
+                for item in fs::read_dir(&local).map_err(|_| LOCAL)? {
+                    let item = item.map_err(|_| LOCAL)?;
+                    let meta = fs::symlink_metadata(item.path()).map_err(|_| LOCAL)?;
+                    if !snapshot::reserved(&item.file_name().to_string_lossy())
+                        || !meta.is_dir()
+                        || local::is_link(&meta)
+                    {
+                        return Err("从云端同步到本地需要本机 NTFS 空文件夹".into());
+                    }
+                }
+            }
+            Origin::Local => {
+                // Validate the source before creating a folder in the bucket.
+                local::walk(&local, |_| Ok(false), &rules, &Default::default())?;
             }
         }
         let storage_id = storage.id().ok_or("请先保存云端存储凭据")?;
         let prefix = format!("{directory}/");
         run(storage, async |op| {
-            let mut listing = op
-                .lister_with(&prefix)
-                .recursive(true)
-                .limit(1)
-                .await
-                .map_err(remote)?;
-            let exists = listing.next().await.transpose().map_err(remote)?.is_some();
-            if !exists {
-                return Err("云端目录不存在，请刷新后重新选择".into());
-            }
-            Ok(())
+            op.prepare_directory(&prefix, initial_source).await
         })?;
         Ok(Self {
             drive_id: Uuid::new_v4(),
@@ -165,6 +173,7 @@ impl Binding {
             prefix,
             local,
             initializing: true,
+            initial_source,
             schedule: SyncSchedule::NEW,
             settings_error: None,
             versions: BTreeMap::new(),
@@ -183,6 +192,10 @@ impl Binding {
             detach: false,
             error: None,
         })
+    }
+
+    pub(super) fn initializing_from_cloud(&self) -> bool {
+        self.initializing && self.initial_source == Origin::Cloud
     }
 
     #[cfg(not(windows))]

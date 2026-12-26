@@ -1,7 +1,7 @@
 use super::{MainApp, Route};
 use crate::{
     cloud::Storage,
-    sync::{self, Binding, SyncSchedule},
+    sync::{self, Binding, Origin, SyncSchedule},
     workspace::Kind,
 };
 use gpui_kit::{
@@ -21,6 +21,39 @@ use gpui_kit::{
 };
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartMode {
+    FromCloud,
+    ToNewFolder,
+    ToExistingFolder,
+}
+
+impl StartMode {
+    fn directory(
+        self,
+        selected: Option<&str>,
+        custom: &str,
+        name: &str,
+    ) -> Result<(Origin, String), &'static str> {
+        match self {
+            Self::FromCloud => Ok((
+                Origin::Cloud,
+                selected.ok_or("请选择已有云端文件夹")?.into(),
+            )),
+            Self::ToExistingFolder => {
+                Ok((Origin::Local, selected.ok_or("请选择云端空文件夹")?.into()))
+            }
+            Self::ToNewFolder => {
+                let custom = custom.trim();
+                Ok((
+                    Origin::Local,
+                    if custom.is_empty() { name } else { custom }.into(),
+                ))
+            }
+        }
+    }
+}
+
 struct CreateForm {
     owner: WeakEntity<MainApp>,
     kind: Kind,
@@ -30,6 +63,8 @@ struct CreateForm {
     selected: usize,
     folders: Vec<String>,
     folder: Option<String>,
+    mode: StartMode,
+    new_folder: Entity<InputState>,
     loading: bool,
     listing_id: u64,
     listing_error: Option<&'static str>,
@@ -67,6 +102,11 @@ impl CreateForm {
             selected: 0,
             folders: vec![],
             folder: None,
+            mode: StartMode::FromCloud,
+            new_folder: input(match kind {
+                Kind::Project => "选填，留空按项目名称自动创建",
+                Kind::Library => "选填，留空按库名称自动创建",
+            }),
             loading: false,
             listing_id: 0,
             listing_error: None,
@@ -170,7 +210,11 @@ impl CreateForm {
         let workspace = &app.read(cx).workspace;
         workspace.validate_name(self.kind, &name)?;
         let schedule = SyncSchedule::from_input(self.drive_check, &self.interval.read(cx).value())?;
-        let directory = self.folder.clone().ok_or("请选择已有云端目录")?;
+        let (source, directory) = self.mode.directory(
+            self.folder.as_deref(),
+            &self.new_folder.read(cx).value(),
+            &name,
+        )?;
         let excludes = self.excludes.read(cx).value().trim().to_owned();
         Binding::validate_excludes(&excludes).map_err(sync::SyncError::message)?;
         workspace.validate_directory(&profile, &directory)?;
@@ -180,8 +224,9 @@ impl CreateForm {
         cx.notify();
         window.refresh();
         let task = cx.background_executor().spawn(async move {
-            let binding =
-                Binding::prepare_filtered(&profile, &directory, &local, &reserved, excludes)?;
+            let binding = Binding::prepare_filtered(
+                &profile, &directory, &local, &reserved, excludes, source,
+            )?;
             Ok::<_, sync::SyncError>(binding.with_schedule(schedule))
         });
         cx.spawn_in(window, async move |form, cx| {
@@ -208,6 +253,16 @@ impl CreateForm {
         })
         .detach();
         Ok(())
+    }
+
+    fn set_mode(&mut self, mode: StartMode, cx: &mut Context<Self>) {
+        if self.busy || self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        self.folder = None;
+        self.error = None;
+        cx.notify();
     }
 
     fn picker(&self, storage: bool, cx: &Context<Self>) -> impl IntoElement {
@@ -302,10 +357,60 @@ impl Render for CreateForm {
                 .child(div().font_weight(FontWeight::MEDIUM).child(label))
         };
         let name_label = SharedString::from(format!("{}名称", self.kind.label()));
-        let local_label = "同步盘位置（本机 NTFS 空文件夹）";
-        let hint = "文件按需下载，保存后自动上传，删除会双向同步。两端同时修改时，本地文件会加上修改时间另存。";
+        let upload = self.mode != StartMode::FromCloud;
+        let create = self.mode == StartMode::ToNewFolder;
+        let folder_label = match self.mode {
+            StartMode::FromCloud => "已有云端文件夹",
+            StartMode::ToExistingFolder => "已有云端空文件夹",
+            StartMode::ToNewFolder => "新建云端文件夹（选填）",
+        };
+        let local_label = if upload {
+            "本地源文件夹（本机 NTFS，可包含文件）"
+        } else {
+            "同步盘位置（本机 NTFS 空文件夹）"
+        };
+        let hint = if upload {
+            "云端一级文件夹必须为空，不存在时自动创建。首次上传后，修改和删除都会双向同步。"
+        } else {
+            "云端文件按需下载。首次同步后，修改和删除都会双向同步。两端同时修改时会另存本地副本。"
+        };
+        let direction = |id: &'static str, label: &'static str, mode: StartMode, active: bool| {
+            Button::new(id)
+                .flex_1()
+                .label(label)
+                .when(active, |b| b.primary())
+                .when(!active, |b| b.outline())
+                .disabled(busy)
+                .on_click(cx.listener(move |form, _, _, cx| {
+                    if !active {
+                        form.set_mode(mode, cx);
+                    }
+                }))
+        };
+        let (toggle_label, toggle_mode) = if create {
+            ("选择已有", StartMode::ToExistingFolder)
+        } else {
+            ("新建文件夹", StartMode::ToNewFolder)
+        };
         v_flex()
             .gap_3()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().font_weight(FontWeight::MEDIUM).child("首次同步方向"))
+                    .child(direction(
+                        "from-cloud",
+                        "云端 → 本地",
+                        StartMode::FromCloud,
+                        !upload,
+                    ))
+                    .child(direction(
+                        "from-local",
+                        "本地 → 云端",
+                        StartMode::ToNewFolder,
+                        upload,
+                    )),
+            )
             .child(
                 h_flex()
                     .gap_3()
@@ -328,23 +433,46 @@ impl Render for CreateForm {
             )
             .child(field("云端存储 · Bucket".into()).child(self.picker(true, cx)))
             .child(
-                field("已有云端目录".into()).child(
+                field(folder_label.into()).child(
                     h_flex()
                         .gap_2()
-                        .child(div().flex_1().min_w_0().child(self.picker(false, cx)))
-                        .child(
-                            Button::new("refresh-folders")
-                                .outline()
-                                .icon(Icon::new(IconName::RefreshCw))
-                                .tooltip("刷新云端目录")
-                                .accessibility_label("刷新云端目录")
-                                .disabled(busy || self.loading)
-                                .loading(self.loading)
-                                .on_click(cx.listener(|form, _, _, cx| {
-                                    form.load_folders(cx);
-                                    cx.notify();
-                                })),
-                        ),
+                        .when(create, |row| {
+                            row.child(
+                                Input::new(&self.new_folder)
+                                    .id("new-cloud-folder")
+                                    .aria_label(folder_label)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .disabled(busy),
+                            )
+                        })
+                        .when(!create, |row| {
+                            row.child(div().flex_1().min_w_0().child(self.picker(false, cx)))
+                                .child(
+                                    Button::new("refresh-folders")
+                                        .outline()
+                                        .icon(Icon::new(IconName::RefreshCw))
+                                        .tooltip("刷新云端目录")
+                                        .accessibility_label("刷新云端目录")
+                                        .disabled(busy || self.loading)
+                                        .loading(self.loading)
+                                        .on_click(cx.listener(|form, _, _, cx| {
+                                            form.load_folders(cx);
+                                            cx.notify();
+                                        })),
+                                )
+                        })
+                        .when(upload, |row| {
+                            row.child(
+                                Button::new("toggle-cloud-folder")
+                                    .outline()
+                                    .label(toggle_label)
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |form, _, _, cx| {
+                                        form.set_mode(toggle_mode, cx);
+                                    })),
+                            )
+                        }),
                 ),
             )
             .child(
@@ -409,18 +537,22 @@ impl Render for CreateForm {
                     .text_color(theme.muted_foreground)
                     .child(hint),
             )
-            .when_some(self.error.or(self.listing_error), |body, error| {
-                body.child(
-                    div()
-                        .id("form-error")
-                        .test_support()
-                        .role(Role::Alert)
-                        .aria_label(error)
-                        .text_sm()
-                        .text_color(theme.danger)
-                        .child(error),
-                )
-            })
+            .when_some(
+                self.error
+                    .or(if create { None } else { self.listing_error }),
+                |body, error| {
+                    body.child(
+                        div()
+                            .id("form-error")
+                            .test_support()
+                            .role(Role::Alert)
+                            .aria_label(error)
+                            .text_sm()
+                            .text_color(theme.danger)
+                            .child(error),
+                    )
+                },
+            )
     }
 }
 
@@ -508,5 +640,28 @@ impl MainApp {
                         )
                 });
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Origin, StartMode};
+
+    #[test]
+    fn only_new_cloud_folders_default_to_the_entry_name() {
+        let existing = Some("selected");
+        for mode in [StartMode::FromCloud, StartMode::ToExistingFolder] {
+            assert!(mode.directory(None, "custom", "project").is_err());
+            let (source, name) = mode.directory(existing, "custom", "project").unwrap();
+            assert_eq!(name, "selected");
+            assert_eq!(source == Origin::Cloud, mode == StartMode::FromCloud);
+        }
+        for (input, expected) in [("  ", "project"), (" custom ", "custom")] {
+            let (source, name) = StartMode::ToNewFolder
+                .directory(existing, input, "project")
+                .unwrap();
+            assert!(source == Origin::Local);
+            assert_eq!(name, expected);
+        }
     }
 }
