@@ -29,7 +29,7 @@ pub(crate) struct Connection {
     cookie: usize,
     source: Arc<Source>,
     watch: Mutex<Watch>,
-    shell_registered: bool,
+    shell_ready: bool,
     directory_warning: AtomicBool,
 }
 
@@ -146,7 +146,7 @@ impl Binding {
     pub fn shell_unavailable(&self) -> bool {
         self.connection
             .as_ref()
-            .is_some_and(|c| !c.shell_registered || c.directory_warning.load(Ordering::Relaxed))
+            .is_some_and(|c| !c.shell_ready || c.directory_warning.load(Ordering::Relaxed))
     }
 
     // Publish only ancestors of successfully reconciled entries. Never enumerate
@@ -234,7 +234,7 @@ impl Binding {
         }
         self.connection = Some(Arc::new(Connection {
             watch: Mutex::new(watch),
-            shell_registered,
+            shell_ready: exclude_metadata(&self.local).is_ok() && shell_registered,
             directory_warning: AtomicBool::new(false),
             key,
             cookie,

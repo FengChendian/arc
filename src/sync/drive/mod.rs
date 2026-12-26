@@ -2,7 +2,7 @@
 //! clean placeholders for data during a scan.
 mod placeholder;
 use placeholder::*;
-pub(super) use placeholder::{placeholder, state};
+pub(super) use placeholder::{exclude_checkpoint, placeholder, state};
 mod provider;
 mod reconcile;
 mod shell;

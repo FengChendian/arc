@@ -2,6 +2,46 @@ use super::*;
 #[test]
 #[cfg(windows)]
 #[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
+fn explorer_excludes_only_local_metadata_and_new_checkpoints() {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_UNPINNED};
+
+    let (storage, _bucket) = seeded(&[("paper.txt", "paper")]);
+    let dir = Root::new();
+    let meta = dir.path().join(".arcsync");
+    let old = meta.join("history/old");
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    fs::write(&old, "existing").unwrap();
+    let mut binding = Binding::prepare(&storage, "docs", dir.path(), &[]).unwrap();
+    binding.sync(&storage);
+    assert_eq!(binding.error, None);
+
+    // Windows represents Excluded by setting both pin attributes.
+    let mask = FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED;
+    let excluded = |p: &Path| fs::symlink_metadata(p).unwrap().file_attributes() & mask == mask;
+    let new = meta.join("history/new");
+    fs::write(&new, "new").unwrap();
+    for path in [
+        &meta,
+        &old,
+        &new,
+        &meta.join("versions.json"),
+        &meta.join("sync.lock"),
+    ] {
+        assert!(excluded(path), "{path:?}");
+    }
+    let tracks = fs::read_dir(binding.history_dir().unwrap()).unwrap();
+    let paths: Vec<_> = tracks.map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(paths.len(), 1);
+    assert!(excluded(&paths[0]));
+    assert!(!excluded(&dir.path().join("paper.txt")));
+    assert!(!excluded(dir.path()));
+    binding.load_snapshot().unwrap();
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
 fn periodic_checks_stay_disabled_and_idle_checks_do_not_rewrite_snapshots() {
     let dir = Root::new();
     let (storage, bucket) = seeded(&[]);

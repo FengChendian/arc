@@ -229,6 +229,39 @@ pub(super) fn mark_uploaded(file: &File, id: &Identity) -> Result<()> {
     check(hr, DRIVE_BUSY)
 }
 
+// The local journal is never uploaded. Exclude the tree once per connection.
+pub(super) fn exclude_metadata(root: &Path) -> Result<()> {
+    let dir = attributes(&root.join(snapshot::DIR))?;
+    let meta = dir.metadata().map_err(|_| LOCAL)?;
+    if !meta.is_dir() || local::is_link(&meta) {
+        return Err(UNSAFE);
+    }
+    exclude(
+        &dir,
+        CF_SET_PIN_FLAG_RECURSE | CF_SET_PIN_FLAG_RECURSE_STOP_ON_ERROR,
+    )
+}
+
+fn exclude(file: &File, flags: CF_SET_PIN_FLAGS) -> Result<()> {
+    check(
+        unsafe {
+            CfSetPinState(
+                file.as_raw_handle(),
+                CF_PIN_STATE_EXCLUDED,
+                flags,
+                null_mut(),
+            )
+        },
+        DRIVE_BUSY,
+    )
+}
+
+// tempfile resets Windows attributes during persist. Restore the exclusion
+// on the exact handle we wrote. A badge failure must not fail a durable save.
+pub(in crate::sync) fn exclude_checkpoint(file: &File) {
+    let _ = exclude(file, CF_SET_PIN_FLAG_NONE);
+}
+
 // Windows can hide the cloud reparse tag on fully populated directories.
 // Query CFAPI itself before converting, marking or reverting one.
 fn directory_handle(path: &Path) -> Result<File> {

@@ -20,7 +20,9 @@ pub(super) fn checkpoint<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         tempfile::NamedTempFile::new_in(path.parent().ok_or(UNSAFE)?).map_err(|_| LOCAL)?;
     serde_json::to_writer(&mut temp, value).map_err(|_| LOCAL)?;
     temp.as_file().sync_all().map_err(|_| LOCAL)?;
-    temp.persist(path).map_err(|_| LOCAL)?;
+    let file = temp.persist(path).map_err(|_| LOCAL)?;
+    #[cfg(windows)]
+    drive::exclude_checkpoint(&file);
     Ok(())
 }
 pub(super) fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {

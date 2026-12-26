@@ -158,7 +158,9 @@ impl Binding {
         if new {
             temp.persist_noclobber(path).map_err(|_| WRITE)?;
         } else {
-            temp.persist(path).map_err(|_| WRITE)?;
+            let file = temp.persist(path).map_err(|_| WRITE)?;
+            #[cfg(windows)]
+            super::drive::exclude_checkpoint(&file);
         }
         Ok(())
     }
