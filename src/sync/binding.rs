@@ -47,7 +47,11 @@ pub struct Binding {
     #[serde(skip)]
     pub(super) delete_review: reconcile::DeletePlan,
     #[serde(skip)]
-    pub(super) conflict_copy: Option<String>,
+    pub(super) tracks: BTreeMap<String, history::Track>,
+    #[serde(skip)]
+    pub(super) repo: Option<Uuid>,
+    #[serde(skip)]
+    pub(super) decision: Option<history::Decision>,
     #[serde(skip)]
     pub(super) detach_lock: Option<std::sync::Arc<fs::File>>,
     #[serde(skip)]
@@ -187,7 +191,9 @@ impl Binding {
             pending: Default::default(),
             approved: None,
             delete_review: Vec::new(),
-            conflict_copy: None,
+            tracks: Default::default(),
+            repo: None,
+            decision: None,
             detach_lock: None,
             detach: false,
             error: None,
@@ -219,6 +225,10 @@ impl Binding {
         rows.into_iter()
             .map(|(path, (size, status))| SyncFile { path, size, status })
             .collect()
+    }
+    pub(super) fn has_conflicts_only(&self) -> bool {
+        self.error.as_deref() == Some(CONFLICT.message())
+            && self.tracks.values().any(|t| t.conflict.is_some())
     }
     pub fn status(&self) -> Status {
         if self.progress.is_some() {

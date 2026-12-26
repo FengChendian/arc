@@ -16,11 +16,12 @@ fn missing_or_mismatched_list_scope_cannot_authorize_deletion() {
         listing("<ContinuationToken>stale</ContinuationToken>"),
     ] {
         let dir = Root::new();
-        let list = many(&["a"]);
-        let (s, rx) = server(vec![(OK, list.clone()), (OK, list), (OK, bad)]);
+        let (s, bucket) = seeded(&[("a", "x")]);
         let mut b = Binding::prepare(&s, "docs", dir.path(), &[]).unwrap();
         b.sync(&s);
         assert_eq!(b.error, None);
+        bucket.lock().unwrap().next_list = Some(bad);
+        bucket.lock().unwrap().requests.clear();
         b.sync_with_recycle(&s, |_| panic!("wrong scope"), |_, _, _| {});
         assert_eq!(
             b.error.as_deref(),
@@ -28,7 +29,14 @@ fn missing_or_mismatched_list_scope_cannot_authorize_deletion() {
         );
         assert!(b.deletion_list().is_none());
         assert!(dir.path().join("a").is_file());
-        assert!(rx.try_iter().all(|r| r.starts_with("GET ")));
+        assert!(
+            bucket
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .all(|r| r.starts_with("GET "))
+        );
     }
 }
 
@@ -37,25 +45,30 @@ fn missing_or_mismatched_list_scope_cannot_authorize_deletion() {
 #[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
 fn nonempty_directory_objects_are_rejected_before_sync_or_deletion() {
     let dir = Root::new();
-    let marker = object("docs/sub/", "dir", 0);
+    let (s, bucket) = seeded(&[("sub/", "")]);
     let bad = object("docs/sub/", "payload", 512);
-    let (s, rx) = server(vec![
-        (OK, bad.clone()),
-        (OK, marker.clone()),
-        (OK, marker),
-        (OK, bad),
-    ]);
+    bucket.lock().unwrap().next_list = Some(bad.clone());
     let err = Binding::prepare(&s, "docs", dir.path(), &[]).err().unwrap();
     assert!(err.message().contains("非空对象"));
     let mut b = Binding::prepare(&s, "docs", dir.path(), &[]).unwrap();
     b.sync(&s);
     assert_eq!(b.error, None);
+    let original = b.versions["sub/"].etag.clone();
+    bucket.lock().unwrap().next_list = Some(bad);
+    bucket.lock().unwrap().requests.clear();
     fs::remove_dir(dir.path().join("sub")).unwrap();
     b.sync(&s);
     assert!(b.error.as_deref().unwrap().contains("非空对象"));
     assert!(b.deletion_list().is_none());
-    assert_eq!(b.versions["sub/"].etag, "\"dir\"");
-    assert!(rx.try_iter().all(|r| r.starts_with("GET ")));
+    assert_eq!(b.versions["sub/"].etag, original);
+    assert!(
+        bucket
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .all(|r| r.starts_with("GET "))
+    );
 }
 
 fn truncated(page: &str, next: &str) -> String {
@@ -152,11 +165,13 @@ fn escaped_prefix_and_continuation_round_trip() {
         (OK, truncated(&first, "p+2=")),
         (OK, second),
     ]);
-    let mut b = Binding::prepare(&s, "笔记 & 资料", dir.path(), &[]).unwrap();
-    b.sync(&s);
-    assert_eq!(b.error, None);
-    assert!(dir.path().join("a").is_file());
-    assert!(dir.path().join("b").is_file());
+    let b = Binding::prepare(&s, "笔记 & 资料", dir.path(), &[]).unwrap();
+    let objects = run(&s, async |op| {
+        op.objects(&b.prefix, &local::Rules::parse("")?, &Default::default())
+            .await
+    })
+    .unwrap();
+    assert!(objects.contains_key("a") && objects.contains_key("b"));
     assert!(
         rx.try_iter()
             .nth(2)

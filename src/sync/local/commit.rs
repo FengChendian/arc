@@ -8,15 +8,25 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const PENDING: &str = "pending-local";
+// Keep file bytes out of the metadata tree. Atomic handle renames require
+// a directory on the same volume. Claim a new sibling, never reuse one.
+pub(in crate::sync) fn pending_path(cache: &Path) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let root = cache.parent().ok_or(UNSAFE)?;
+    let name = hex::encode(Sha256::digest(root.as_os_str().as_encoded_bytes()));
+    Ok(root
+        .parent()
+        .ok_or(UNSAFE)?
+        .join(format!(".arc-pending-local-{name}")))
+}
 const RECOVER: SyncError = SyncError::Message(
-    "本地文件提交中断，请核对并移出 .arcsync/pending-local 中的文件，删除该空目录后重试",
+    "本地文件提交中断，请核对同步盘同级 .arc-pending-local-* 中的文件，移出并删除空暂存目录后重试",
 );
 
 // A crash between moving the old file and publishing the new one must never
 // turn the missing path into a remote deletion on the next scan.
 pub(in crate::sync) fn ensure_idle(cache: &Path) -> Result<()> {
-    match fs::symlink_metadata(cache.join(PENDING)) {
+    match fs::symlink_metadata(pending_path(cache)?) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         _ => Err(RECOVER),
     }
@@ -87,7 +97,7 @@ pub(in crate::sync) fn stage<'a>(cache: &Path, path: &'a Path, file: File) -> Re
     {
         return Err(UNSAFE);
     }
-    let root = cache.join(PENDING);
+    let root = pending_path(cache)?;
     fs::create_dir(&root).map_err(|e| match e.kind() {
         io::ErrorKind::AlreadyExists => RECOVER,
         _ => LOCAL,
@@ -115,7 +125,7 @@ pub(in crate::sync) fn stage<'a>(cache: &Path, path: &'a Path, file: File) -> Re
 impl Staged<'_> {
     // Leave the recovery directory in place until both names are accounted for.
     // A crash must not turn an interrupted rename into a cloud deletion.
-    #[cfg(windows)]
+    #[cfg(all(windows, test))]
     pub(in crate::sync) fn keep_as(
         self,
         target: &Path,

@@ -29,8 +29,9 @@ struct Snapshot<T> {
     versions: T,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     delete_review: DeletePlan,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    conflict_copy: Option<String>,
+    protocol: u32,
+    repo: Option<Uuid>,
+    drive: Uuid,
 }
 
 impl Workspace {
@@ -48,7 +49,7 @@ impl Workspace {
 }
 
 impl Binding {
-    fn metadata_dir(&self, create: bool) -> Result<PathBuf> {
+    pub(super) fn metadata_dir(&self, create: bool) -> Result<PathBuf> {
         if self.local.canonicalize().map_err(|_| LOCAL)? != self.local {
             return Err(UNSAFE);
         }
@@ -104,13 +105,18 @@ impl Binding {
             Ok(file) => {
                 let saved: Snapshot<BTreeMap<String, Version>> =
                     serde_json::from_reader(BufReader::new(file)).map_err(|_| READ)?;
-                if saved.storage_id != self.storage_id || saved.prefix != self.prefix {
+                if saved.protocol != 1
+                    || saved.drive != self.drive_id
+                    || saved.storage_id != self.storage_id
+                    || saved.prefix != self.prefix
+                {
                     return Err("项目同步记录与当前云端绑定不匹配".into());
                 }
                 self.initializing = saved.initializing;
                 self.versions = saved.versions;
                 self.delete_review = saved.delete_review;
-                self.conflict_copy = saved.conflict_copy;
+                self.repo = saved.repo;
+                self.restore_tracks()?;
             }
             Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
                 self.versions.retain(|key, _| !reserved(key));
@@ -133,7 +139,9 @@ impl Binding {
             initializing: self.initializing,
             versions: &self.versions,
             delete_review: self.delete_review.clone(),
-            conflict_copy: self.conflict_copy.clone(),
+            protocol: 1,
+            repo: self.repo,
+            drive: self.drive_id,
         };
         let mut temp =
             tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(|_| WRITE)?;

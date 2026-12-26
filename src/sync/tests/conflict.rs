@@ -10,12 +10,12 @@ fn invalid_pages_never_authorize_deletions() {
         "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>",
         "<ListBucketResult><IsTruncated>false</IsTruncated><KeyCount>5</KeyCount></ListBucketResult>",
     ] {
-        let list = many(&["a"]);
-        let (s, _rx) = server(vec![(OK, list.clone()), (OK, list), (OK, page.into())]);
+        let (s, bucket) = seeded(&[("a", "1")]);
         let dir = Root::new();
         let mut b = Binding::prepare(&s, "docs", dir.path(), &[]).unwrap();
         b.sync(&s);
         assert_eq!(b.error, None);
+        bucket.lock().unwrap().next_list = Some(page.into());
         b.sync_with_recycle(&s, |_| panic!("unsafe delete"), |_, _, _| {});
         assert!(b.error.is_some());
         assert!(b.versions.contains_key("a"));
@@ -41,10 +41,10 @@ fn paths_are_checked_before_first_write() {
         assert!(local_files(dir.path()).unwrap().is_empty());
     }
     let dir = Root::new();
-    let list = many(&["a"]);
-    let (s, rx) = server(vec![(OK, list.clone()), (OK, list.clone()), (OK, list)]);
+    let (s, bucket) = seeded(&[("a", "1")]);
     let mut b = Binding::prepare(&s, "docs", dir.path(), &[]).unwrap();
     b.sync(&s);
+    bucket.lock().unwrap().requests.clear();
     let path = dir.path().join("a");
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();
@@ -53,39 +53,44 @@ fn paths_are_checked_before_first_write() {
     assert!(b.error.as_deref().unwrap().contains("文件和目录"));
     assert_eq!(b.files()[0].status, Status::Failed);
     assert_eq!(b.versions.len(), 1);
-    assert!(rx.try_iter().all(|r| r.starts_with("GET ")));
+    assert!(
+        bucket
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .all(|r| r.starts_with("GET "))
+    );
 }
 
 #[test]
 #[cfg(windows)]
 #[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
 fn mass_deletion_must_match_the_confirmed_plan() {
-    let dir = Root::new();
-    let list = many(&["a", "b", "c", "d"]);
-    let (s, _rx) = server(vec![
-        (OK, list.clone()),
-        (OK, list),
-        (OK, listing("")),
-        (OK, many(&["d"])),
-        (OK, many(&["d"])),
-    ]);
-    let mut b = Binding::prepare(&s, "docs", dir.path(), &[]).unwrap();
-    b.sync(&s);
-    for n in [4, 3] {
-        b.sync_with_recycle(&s, |_| panic!("unapproved deletion"), |_, _, _| {});
-        assert_eq!(b.deletion_list().unwrap().len(), n);
-        assert!(b.approve_deletes());
+    let (s, _bucket) = seeded(&[("a", "1"), ("b", "1"), ("c", "1"), ("d", "1")]);
+    let (dir, mut b) = join(&s);
+    let (peer, mut p) = join(&s);
+    for key in ["a", "b", "c", "d"] {
+        fs::remove_file(peer.path().join(key)).unwrap()
     }
-    let bin = tempfile::tempdir().unwrap();
-    b.sync_with_recycle(
-        &s,
-        |path| fs::rename(path, bin.path().join(path.file_name().unwrap())).map_err(|_| RECYCLE),
-        |_, _, _| {},
-    );
+    p.sync(&s);
+    assert!(p.approve_deletes());
+    p.sync(&s);
+    assert_eq!(p.error, None);
+    b.sync(&s);
+    assert_eq!(b.deletion_list().unwrap().len(), 4);
+    assert!(b.approve_deletes());
+    fs::write(peer.path().join("d"), "2").unwrap();
+    p.sync(&s);
+    assert_eq!(p.error, None);
+    b.sync(&s);
+    assert_eq!(b.deletion_list().unwrap().len(), 3);
+    assert!(b.approve_deletes());
+    b.sync(&s);
     assert_eq!(b.error, None);
     assert_eq!(b.versions.len(), 1);
-    assert_eq!(fs::read_dir(bin.path()).unwrap().count(), 0);
     assert!(!dir.path().join("a").exists());
+    assert_eq!(fs::read(dir.path().join("d")).unwrap(), b"2");
 }
 
 #[test]
@@ -95,21 +100,13 @@ fn pending_deletion_survives_restart_retry_and_shrinking_below_threshold() {
     let dir = Root::new();
     let cfg = tempfile::tempdir().unwrap();
     let path = cfg.path().join("workspace.json");
-    let list = many(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]);
-    let mut responses = vec![(OK, list.clone()), (OK, list.clone())];
-    responses.extend((0..4).map(|_| (OK, list.clone())));
-    responses.extend([
-        (OK, String::new()),
-        (OK, String::new()),
-        ("204 No Content", String::new()),
-        ("204 No Content", String::new()),
-    ]);
-    let (s, rx) = server(responses);
+    let (s, bucket) = seeded(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"].map(|k| (k, "1")));
     let mut b = Binding::prepare(&s, "docs", dir.path(), &[])
         .unwrap()
         .with_schedule(AUTOMATIC);
     b.sync(&s);
     assert_eq!(b.error, None);
+    bucket.lock().unwrap().writes.clear();
     for key in ["a", "b", "c"] {
         fs::remove_file(dir.path().join(key)).unwrap();
     }
@@ -136,15 +133,19 @@ fn pending_deletion_survives_restart_retry_and_shrinking_below_threshold() {
         b.sync(&s);
         assert_eq!(b.deletion_list().unwrap().len(), 2);
     }
-    assert!(rx.try_iter().all(|r| r.starts_with("GET ")));
+    assert!(bucket.lock().unwrap().writes.is_empty());
     assert!(b.approve_deletes());
     b.sync(&s);
     assert_eq!(b.error, None);
-    let requests: Vec<_> = rx.try_iter().collect();
-    assert_eq!(requests.len(), 5);
-    assert!(requests[2].starts_with("PUT /shared/docs/k "));
-    assert!(requests[3].starts_with("DELETE /shared/docs/b "));
-    assert!(requests[4].starts_with("DELETE /shared/docs/a "));
+    let writes = bucket.lock().unwrap().writes.clone();
+    assert_eq!(
+        writes
+            .iter()
+            .filter(|k| !k.contains(".arcsync"))
+            .cloned()
+            .collect::<Vec<_>>(),
+        ["docs/k", "docs/b", "docs/a"]
+    );
     drop(w);
     let w = Workspace::load(Some(path));
     assert!(

@@ -5,6 +5,7 @@ use super::*;
 #[derive(PartialEq, Eq)]
 pub(in crate::sync) enum WriteGuard {
     CreateOnly,
+    Journal,
     Versioned(Option<Revision>),
 }
 
@@ -56,7 +57,7 @@ impl WriteGuard {
     pub(in crate::sync) fn condition(&self, request: Builder) -> Builder {
         match self {
             Self::CreateOnly => request.header("x-oss-forbid-overwrite", "true"),
-            Self::Versioned(_) => request,
+            Self::Journal | Self::Versioned(_) => request,
         }
     }
 

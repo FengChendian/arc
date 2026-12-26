@@ -1,17 +1,28 @@
 use super::*;
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Identity {
     pub(super) key: String,
     pub(super) etag: String,
+    pub(super) repo: Uuid,
+    pub(super) rev: Uuid,
+    pub(super) digest: String,
+    pub(super) size: u64,
 }
 
 impl Identity {
-    pub(super) fn encode(key: &str, etag: &str) -> Result<Vec<u8>> {
-        let bytes = serde_json::to_vec(&Self {
+    pub(super) fn new(key: &str, repo: Uuid, h: &history::Head) -> Result<Self> {
+        let v = h.live().ok_or(history::BAD)?;
+        Ok(Self {
             key: key.into(),
-            etag: etag.into(),
+            repo,
+            rev: h.step.rev,
+            etag: v.etag,
+            size: v.size,
+            digest: v.digest,
         })
-        .map_err(|_| UNSAFE)?;
+    }
+    pub(super) fn encode(&self) -> Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(self).map_err(|_| UNSAFE)?;
         if bytes.len() > CF_PLACEHOLDER_MAX_FILE_IDENTITY_LENGTH as usize {
             return Err(UNSAFE);
         }
@@ -22,6 +33,7 @@ impl Identity {
         let value: Self = serde_json::from_slice(bytes).map_err(|_| UNSAFE)?;
         if snapshot::reserved(&value.key)
             || !value.key.split('/').all(valid_component)
+            || value.digest.len() != 64
             || value.etag.is_empty()
         {
             return Err(UNSAFE);
@@ -40,14 +52,14 @@ pub(super) fn metadata(size: u64) -> Result<CF_FS_METADATA> {
     })
 }
 
-pub(super) fn create(path: &Path, key: &str, tag: &str, size: u64) -> Result<()> {
+pub(super) fn create(path: &Path, id: &Identity) -> Result<()> {
     let dir = path.parent().ok_or(UNSAFE)?;
     fs::create_dir_all(dir).map_err(|_| LOCAL)?;
     let name = wide(Path::new(path.file_name().ok_or(UNSAFE)?));
-    let identity = Identity::encode(key, tag)?;
+    let identity = id.encode()?;
     let mut entry = CF_PLACEHOLDER_CREATE_INFO {
         RelativeFileName: name.as_ptr(),
-        FsMetadata: metadata(size)?,
+        FsMetadata: metadata(id.size)?,
         FileIdentity: identity.as_ptr().cast(),
         FileIdentityLength: identity.len() as u32,
         Flags: CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
@@ -149,9 +161,9 @@ impl Drop for Exclusive {
     }
 }
 
-pub(super) fn refresh(path: &Path, key: &str, tag: &str, size: u64) -> Result<()> {
-    let identity = Identity::encode(key, tag)?;
-    let meta = metadata(size)?;
+pub(super) fn refresh(path: &Path, id: &Identity, evict: bool) -> Result<()> {
+    let identity = id.encode()?;
+    let meta = metadata(id.size)?;
     let mut handle = null_mut();
     check(
         unsafe {
@@ -175,7 +187,7 @@ pub(super) fn refresh(path: &Path, key: &str, tag: &str, size: u64) -> Result<()
                 null(),
                 0,
                 CF_UPDATE_FLAG_VERIFY_IN_SYNC
-                    | CF_UPDATE_FLAG_DEHYDRATE
+                    | if evict { CF_UPDATE_FLAG_DEHYDRATE } else { 0 }
                     | CF_UPDATE_FLAG_MARK_IN_SYNC,
                 null_mut(),
                 null_mut(),
@@ -185,8 +197,8 @@ pub(super) fn refresh(path: &Path, key: &str, tag: &str, size: u64) -> Result<()
     )
 }
 
-pub(super) fn mark_uploaded(file: &File, key: &str, tag: &str) -> Result<()> {
-    let id = Identity::encode(key, tag)?;
+pub(super) fn mark_uploaded(file: &File, id: &Identity) -> Result<()> {
+    let id = id.encode()?;
     let handle = file.as_raw_handle();
     let hr = if state(file)? == 0 {
         unsafe {

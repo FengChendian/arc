@@ -1,5 +1,5 @@
 use super::{MainApp, Route, panel};
-use crate::sync::{Binding, Origin};
+use crate::sync::{Binding, Choice, Origin};
 use gpui_kit::{
     assets::IconName,
     component::{
@@ -261,7 +261,7 @@ impl MainApp {
             .when_some(binding.error.clone(), |panel, error| {
                 let error = if binding.paused {error} else if binding.will_retry() {
                     format!("{error}（稍后自动重试）")
-                } else if binding.schedule.enabled {
+                } else if binding.schedule.enabled && binding.issues().is_empty() {
                     format!("{error}（自动同步已暂停，请处理后重试）")
                 } else {
                     error
@@ -303,6 +303,35 @@ impl MainApp {
             return row;
         }
         let mut actions = v_flex().gap_2();
+        for (number, (key, description, options)) in binding.issues().into_iter().enumerate() {
+            let mut buttons = h_flex().flex_wrap().gap_2();
+            for (choice, label) in options {
+                let key = key.clone();
+                let id = match choice {
+                    Choice::Both => "both",
+                    Choice::Local => "local",
+                    Choice::Cloud => "cloud",
+                    Choice::Recover => "recover",
+                    Choice::Download => "cloud-copy",
+                };
+                buttons = buttons.child(
+                    Button::new((id, number))
+                        .small()
+                        .outline()
+                        .label(label)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.confirm_resolution(index, key.clone(), choice, label, window, cx);
+                        })),
+                );
+            }
+            actions = actions.child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_color(cx.theme().danger).child(key))
+                    .child(div().text_xs().child(description))
+                    .child(buttons),
+            );
+        }
         if let Some(deletes) = binding.deletion_list() {
             let count = deletes.len();
             let list = v_flex()
@@ -361,6 +390,91 @@ impl MainApp {
         )
     }
 
+    fn confirm_resolution(
+        &self,
+        index: usize,
+        key: String,
+        choice: Choice,
+        label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if choice == Choice::Download {
+            let Some(export) = self.workspace.conflict_export(index, &key) else {
+                return;
+            };
+            let dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
+            let dialog = cx.prompt_for_new_path(
+                &dir,
+                std::path::Path::new(&key)
+                    .file_name()
+                    .and_then(|n| n.to_str()),
+            );
+            cx.spawn_in(window, async move |app, cx| {
+                let Ok(Ok(Some(path))) = dialog.await else {
+                    return;
+                };
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { export.save(&path) })
+                    .await;
+                _ = app.update_in(cx, |_, window, cx| {
+                    let message =
+                        result.err().map_or("云端文件已另存，未改变冲突状态", |e| {
+                            e.message()
+                        });
+                    window.open_alert_dialog(cx, move |dialog, _, _| {
+                        dialog.centered().title(message)
+                    });
+                });
+            })
+            .detach();
+            return;
+        }
+        let Some(selected) = self.workspace.entries[index]
+            .binding
+            .as_ref()
+            .and_then(|b| b.resolution(&key, choice))
+        else {
+            return;
+        };
+        let owner = cx.weak_entity();
+        let note = match choice {
+            Choice::Download => return,
+            Choice::Both => "先将本地内容另存为同目录的普通文件，再将原路径更新为云端内容。",
+            Choice::Local => {
+                "用当前本地状态替换云端状态，包括删除。Arc 不保留旧内容。手工合并请先保存合并结果，再重新检查。"
+            }
+            Choice::Cloud => "采用当前云端状态，包括删除。本地不同的工作文件将移入回收站。",
+            Choice::Recover => {
+                "仅当原设备的任务已经停止、确认没有在途写请求时继续。将按实际内容补记提交，或在原文件未变时撤销未完成的操作。"
+            }
+        };
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let owner = owner.clone();
+            let selected = selected.clone();
+            dialog
+                .centered()
+                .confirm()
+                .title(format!("{label}？"))
+                .child(key.clone())
+                .child(note)
+                .on_ok(move |_, _, cx| {
+                    _ = owner.update(cx, |app, cx| {
+                        if let Some(b) = app
+                            .workspace
+                            .entries
+                            .get_mut(index)
+                            .and_then(|e| e.binding.as_mut())
+                            && b.choose(selected.clone())
+                        {
+                            app.sync_entry(index, cx)
+                        }
+                    });
+                    true
+                })
+        });
+    }
     fn review_sync(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.workspace.entries[index]
             .binding

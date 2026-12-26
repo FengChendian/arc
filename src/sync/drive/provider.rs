@@ -16,6 +16,7 @@ use windows_sys::Win32::Foundation::STATUS_CLOUD_FILE_UNSUCCESSFUL;
 struct Source {
     storage: RwLock<Storage>,
     prefix: String,
+    repo: RwLock<Option<Uuid>>,
 }
 
 // Use opaque cookies instead of passing a borrowed pointer across the FFI
@@ -33,6 +34,9 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
+    pub(in crate::sync) fn set_repo(&self, repo: Uuid) {
+        *self.source.repo.write().unwrap() = Some(repo);
+    }
     pub(in crate::sync) fn modified(&self) -> bool {
         self.watch.lock().unwrap().modified()
     }
@@ -177,6 +181,7 @@ impl Binding {
         let source = Arc::new(Source {
             storage: RwLock::new(storage.clone()),
             prefix: self.prefix.clone(),
+            repo: RwLock::new(self.repo),
         });
         let cookie = NEXT.fetch_add(1, Ordering::Relaxed);
         SOURCES.lock().unwrap().insert(cookie, source.clone());
@@ -254,6 +259,11 @@ unsafe extern "system" fn fetch(
             .cloned()
             .ok_or(LOCAL)?;
         let storage = source.storage.read().unwrap().clone();
+        if *source.repo.read().unwrap() != Some(identity.repo)
+            || identity.size != info.FileSize as u64
+        {
+            return Err(UNSAFE);
+        }
         let object = format!("{}{}", source.prefix, identity.key);
         let offset = request.RequiredFileOffset;
         let end = offset
@@ -267,27 +277,28 @@ unsafe extern "system" fn fetch(
             let meta = client.stat(&object).await.map_err(remote)?;
             let tag = meta.etag().ok_or(CONFLICT)?;
             if tag != identity.etag || meta.content_length() != info.FileSize as u64 {
-                // A new size or ETag must invalidate *all* previously fetched ranges.
-                let new = Identity::encode(&identity.key, tag)?;
-                let metadata = metadata(meta.content_length())?;
-                let restart = CF_OPERATION_PARAMETERS_0_3 {
-                    Flags: CF_OPERATION_RESTART_HYDRATION_FLAG_MARK_IN_SYNC,
-                    FsMetadata: &metadata,
-                    FileIdentity: new.as_ptr().cast(),
-                    FileIdentityLength: new.len() as u32,
-                };
-                let mut params = CF_OPERATION_PARAMETERS {
-                    ParamSize: (offset_of!(CF_OPERATION_PARAMETERS, Anonymous)
-                        + size_of_val(&restart)) as u32,
-                    Anonymous: CF_OPERATION_PARAMETERS_0 {
-                        RestartHydration: restart,
-                    },
-                };
-                let op = CF_OPERATION_INFO {
-                    Type: CF_OPERATION_TYPE_RESTART_HYDRATION,
-                    ..op
-                };
-                return check(unsafe { CfExecute(&op, &mut params) }, LOCAL);
+                return Err(CONFLICT);
+            }
+            // Do not hydrate bytes from an unfinished replacement or splice revisions.
+            let mut track = history::Track::new(&identity.key);
+            let log_path = history::journal_key(&source.prefix, &identity.key);
+            let stat = client.object(&log_path).await?.ok_or(CONFLICT)?;
+            let log = history::read_log(
+                &client,
+                &source.prefix,
+                identity.repo,
+                &mut track,
+                Some(&stat),
+            )
+            .await?;
+            if log.graph.pending.is_some()
+                || Identity::new(
+                    &identity.key,
+                    identity.repo,
+                    log.graph.head.as_ref().ok_or(CONFLICT)?,
+                )? != identity
+            {
+                return Err(CONFLICT);
             }
             let reader = client
                 .reader_with(&object)
@@ -303,6 +314,8 @@ unsafe extern "system" fn fetch(
             const BLOCK: usize = 1024 * 1024;
             let mut buffer = Vec::with_capacity(BLOCK);
             let mut position = offset;
+            use sha2::{Digest, Sha256};
+            let mut full = (offset == 0 && end == info.FileSize).then(Sha256::new);
             while let Some(chunk) = stream.next().await {
                 let bytes = chunk.map_err(remote)?.to_bytes();
                 let mut part = bytes.as_ref();
@@ -315,6 +328,14 @@ unsafe extern "system" fn fetch(
                         return Err(SyncError::Network);
                     }
                     if buffer.len() == BLOCK || next == end {
+                        if let Some(hash) = full.as_mut() {
+                            hash.update(&buffer);
+                            if next == end
+                                && hex::encode(hash.clone().finalize()) != identity.digest
+                            {
+                                return Err(history::BAD);
+                            }
+                        }
                         transfer(&op, position, buffer.len() as i64, Some(&buffer))?;
                         buffer.clear();
                         position = next;

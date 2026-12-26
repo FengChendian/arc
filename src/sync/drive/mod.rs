@@ -7,7 +7,7 @@ mod provider;
 mod reconcile;
 mod shell;
 mod watch;
-pub(super) use reconcile::remove_clean;
+pub(super) use reconcile::{apply, capture, conflict_name, identity_applied};
 
 use super::*;
 pub(super) use provider::Connection;

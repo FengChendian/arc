@@ -15,7 +15,7 @@ pub(super) struct Transfer<'a> {
 fn fingerprint(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
-fn checkpoint<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(super) fn checkpoint<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let mut temp =
         tempfile::NamedTempFile::new_in(path.parent().ok_or(UNSAFE)?).map_err(|_| LOCAL)?;
     serde_json::to_writer(&mut temp, value).map_err(|_| LOCAL)?;
@@ -23,7 +23,7 @@ fn checkpoint<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     temp.persist(path).map_err(|_| LOCAL)?;
     Ok(())
 }
-fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+pub(super) fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     match fs::symlink_metadata(path) {
         Ok(m) if !m.is_file() || local::is_link(&m) => Err(UNSAFE),
         Ok(_) => serde_json::from_reader(fs::File::open(path).map_err(|_| LOCAL)?)
@@ -40,12 +40,23 @@ impl Transfer<'_> {
     }
 
     // Never stream a mutable application file directly to the network.
+    #[cfg(test)]
     pub async fn upload(
         &self,
         key: &str,
         path: &Path,
         etag: Option<&str>,
         previous: Option<&Version>,
+    ) -> Result<Version> {
+        self.write_file(key, path, etag, previous, None).await
+    }
+    pub async fn write_file(
+        &self,
+        key: &str,
+        path: &Path,
+        etag: Option<&str>,
+        previous: Option<&Version>,
+        dispatch: Option<&mut history::Dispatch<'_>>,
     ) -> Result<Version> {
         let mut temp = tempfile::NamedTempFile::new().map_err(|_| LOCAL)?;
         let mut options = fs::File::options();
@@ -73,6 +84,11 @@ impl Transfer<'_> {
         if self.control.digest(path)? != digest {
             return Err(DRIVE_BUSY);
         }
+        if let Some(d) = &dispatch
+            && d.digest != digest
+        {
+            return Err(DRIVE_BUSY);
+        }
         if let Some(old) = previous
             && etag == Some(old.etag.as_str())
             && old.digest == digest
@@ -83,7 +99,7 @@ impl Transfer<'_> {
                 ..old.clone()
             });
         }
-        self.send_snapshot(key, temp.path(), etag, digest, modified(&meta))
+        self.send_snapshot(key, temp.path(), etag, digest, modified(&meta), dispatch)
             .await
     }
 
@@ -94,18 +110,29 @@ impl Transfer<'_> {
         etag: Option<&str>,
         digest: String,
         modified: Option<std::time::SystemTime>,
+        dispatch: Option<&mut history::Dispatch<'_>>,
     ) -> Result<Version> {
         let mut file = fs::File::open(path).map_err(|_| LOCAL)?;
         let size = file.metadata().map_err(|_| LOCAL)?.len();
         self.control.check()?;
         let tag = if size > CHUNK as u64 {
-            self.multipart(key, &mut file, size, &digest, etag).await?
+            self.multipart(key, &mut file, size, &digest, etag, dispatch)
+                .await?
         } else {
             self.control.start(size, 0);
             let mut bytes = Vec::with_capacity(size as usize);
             file.read_to_end(&mut bytes).map_err(|_| LOCAL)?;
+            let coordinated = dispatch.is_some();
+            if let Some(d) = dispatch {
+                d.send(self.op).await?
+            }
             let tag = if let Some(oss) = &self.op.oss {
-                oss.put(self.op, key, etag, bytes).await?
+                if coordinated && etag.is_some() {
+                    oss.guarded_put(self.op, key, bytes, oss::WriteGuard::Journal)
+                        .await?
+                } else {
+                    oss.put(self.op, key, etag, bytes).await?
+                }
             } else {
                 let put = self.op.write_with(key, bytes);
                 let meta = match etag {

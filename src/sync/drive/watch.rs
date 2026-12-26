@@ -137,10 +137,17 @@ impl Binding {
             if let Some(p) = inspect(&file)?
                 && p.clean
                 && p.identity.key == key
-                && self
-                    .versions
-                    .get(&key)
-                    .is_some_and(|v| v.etag == p.identity.etag && v.size == meta.len())
+                && self.versions.get(&key).is_some_and(|v| {
+                    v.etag == p.identity.etag
+                        && v.size == meta.len()
+                        && v.digest == p.identity.digest
+                        && self.tracks.get(&key).is_some_and(|t| {
+                            t.pending.is_empty()
+                                && t.base
+                                    .as_ref()
+                                    .is_some_and(|h| h.step.rev == p.identity.rev)
+                        })
+                })
             {
                 continue;
             }

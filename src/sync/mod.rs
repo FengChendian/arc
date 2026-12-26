@@ -3,6 +3,8 @@ mod binding;
 #[cfg(windows)]
 mod drive;
 mod error;
+mod history;
+pub use history::Choice;
 mod job;
 mod local;
 mod model;

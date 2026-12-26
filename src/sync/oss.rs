@@ -103,6 +103,66 @@ impl Client {
         }
     }
 
+    pub async fn append(
+        &self,
+        op: &Session,
+        key: &str,
+        position: u64,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
+        let next = position.checked_add(bytes.len() as u64).ok_or(UNSAFE)?;
+        if bytes.is_empty() || next > 5 * 1024 * 1024 * 1024 {
+            return Err("同步日志过大，已暂停此路径".into());
+        }
+        let url = format!("{}?append&position={position}", self.url(key));
+        let res = self
+            .send(
+                op,
+                Request::post(url)
+                    .header("content-length", bytes.len())
+                    .header("content-type", "application/x-ndjson"),
+                bytes,
+            )
+            .await?;
+        match res.status().as_u16() {
+            200 if res
+                .headers()
+                .get("x-oss-next-append-position")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                == Some(next) =>
+            {
+                Ok(())
+            }
+            409 if res
+                .body()
+                .to_bytes()
+                .windows(b"PositionNotEqualToLength".len())
+                .any(|w| w == b"PositionNotEqualToLength") =>
+            {
+                Err(history::RETRY)
+            }
+            409 => Err("OSS 日志无法追加，请检查对象类型和保留策略".into()),
+            401 | 403 => Err("OSS 拒绝写入同步日志，请检查权限".into()),
+            200 | 408 | 429 | 500..=599 => Err(SyncError::Network),
+            _ => Err("OSS 拒绝追加同步日志，请检查存储桶配置".into()),
+        }
+    }
+    pub async fn delete_owned(
+        &self,
+        op: &Session,
+        key: &str,
+        _owner: &history::Dispatch<'_>,
+    ) -> Result<()> {
+        let res = self
+            .send(op, Request::delete(self.url(key)), vec![])
+            .await?;
+        match res.status().as_u16() {
+            204 | 200 => Ok(()),
+            401 | 403 => Err("OSS 拒绝删除，请检查权限".into()),
+            _ => Err(SyncError::Network),
+        }
+    }
     pub async fn put(
         &self,
         op: &Session,
@@ -111,6 +171,15 @@ impl Client {
         bytes: Vec<u8>,
     ) -> Result<String> {
         let guard = self.prepare(op, key, base).await?;
+        self.guarded_put(op, key, bytes, guard).await
+    }
+    pub async fn guarded_put(
+        &self,
+        op: &Session,
+        key: &str,
+        bytes: Vec<u8>,
+        guard: WriteGuard,
+    ) -> Result<String> {
         let builder =
             guard.condition(Request::put(self.url(key)).header("content-length", bytes.len()));
         let res = self.send(op, builder, bytes).await?;

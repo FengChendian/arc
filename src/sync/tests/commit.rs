@@ -46,7 +46,9 @@ fn recycle_never_touches_a_recreated_file_even_if_recycling_fails() {
         assert_eq!(fs::read(&path).unwrap(), b"editor");
         assert_eq!(commit::ensure_idle(&cache).is_err(), fail);
         if fail {
-            assert_eq!(fs::read(cache.join("pending-local/a")).unwrap(), b"old");
+            let staged = commit::pending_path(&cache).unwrap();
+            assert_eq!(fs::read(staged.join("a")).unwrap(), b"old");
+            fs::rename(staged, dir.path().join("saved")).unwrap();
         }
     }
 }
@@ -66,6 +68,8 @@ fn interrupted_commit_blocks_remote_deletion_on_restart() {
     let mut reopened: Binding = serde_json::from_value(serde_json::to_value(b).unwrap()).unwrap();
     reopened.sync(&s);
     assert!(reopened.error.unwrap().contains("pending-local"));
-    assert_eq!(fs::read(cache.join("pending-local/a")).unwrap(), b"1");
+    let staged = commit::pending_path(&cache).unwrap();
+    assert_eq!(fs::read(staged.join("a")).unwrap(), b"1");
+    fs::rename(staged, dir.path().join("saved")).unwrap();
     assert_eq!(rx.try_iter().count(), 1);
 }

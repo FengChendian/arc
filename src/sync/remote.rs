@@ -107,6 +107,23 @@ impl Session {
     }
 
     pub async fn object(&self, key: &str) -> Result<Option<Object>> {
+        if key.ends_with('/') {
+            // stat on directories can synthesize a directory without an ETag.
+            // Only the exact zero-byte marker is a versioned object.
+            let mut pages = self
+                .lister_with(key)
+                .recursive(true)
+                .limit(1)
+                .await
+                .map_err(remote)?;
+            if let Some(obj) = pages.next().await {
+                let obj = obj.map_err(remote)?;
+                if obj.path() == key {
+                    return Ok(Some(Object::from_meta(obj.metadata())?));
+                }
+            }
+            return Ok(None);
+        }
         match self.stat(key).await {
             Ok(meta) => Ok(Some(Object::from_meta(&meta)?)),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -114,12 +131,22 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
     pub async fn objects(
         &self,
         prefix: &str,
         rules: &local::Rules,
         control: &job::Control,
     ) -> Result<Objects> {
+        Ok(self.inventory(prefix, rules, control).await?.0)
+    }
+    pub async fn inventory(
+        &self,
+        prefix: &str,
+        rules: &local::Rules,
+        control: &job::Control,
+    ) -> Result<(Objects, Objects)> {
+        let mut logs = Objects::new();
         let mut objects = Objects::new();
         let mut listing = self
             .lister_with(prefix)
@@ -130,6 +157,15 @@ impl Session {
             control.check()?;
             let item = item.map_err(remote)?;
             let key = item.path().strip_prefix(prefix).ok_or(UNSAFE)?;
+            if key.starts_with(".arcsync/") && key.ends_with(".jsonl") {
+                if logs
+                    .insert(item.path().to_string(), Object::from_meta(item.metadata())?)
+                    .is_some()
+                {
+                    return Err(SyncError::InvalidListing);
+                }
+                continue;
+            }
             if key.is_empty() || snapshot::reserved(key) || rules.excludes(key) {
                 continue;
             }
@@ -144,12 +180,12 @@ impl Session {
                 return Err(SyncError::InvalidListing);
             }
         }
-        Ok(objects)
+        Ok((objects, logs))
     }
 }
+#[derive(Clone)]
 pub(super) struct Object {
     pub version: (String, u64),
-    pub modified: Option<std::time::SystemTime>,
 }
 impl Object {
     fn from_meta(meta: &opendal::Metadata) -> Result<Self> {
@@ -159,10 +195,6 @@ impl Object {
             .ok_or("云端未返回文件版本，无法安全同步")?;
         Ok(Self {
             version: (tag.to_owned(), meta.content_length()),
-            modified: meta
-                .last_modified()
-                .map(Into::into)
-                .filter(|t| *t >= std::time::UNIX_EPOCH),
         })
     }
 }
@@ -173,7 +205,7 @@ pub(super) type Objects = BTreeMap<String, Object>;
 struct CheckedTransport {
     inner: HttpTransporter,
     bucket: String,
-    // A Session issues one listing. Reject token cycles even on empty pages.
+    // Each session lists sequentially. Reset continuation tracking on the first page.
     seen_tokens: std::sync::Mutex<BTreeSet<String>>,
 }
 
@@ -232,6 +264,9 @@ impl CheckedTransport {
         use SyncError::InvalidListing as invalid;
         use quick_xml::{Reader, events::Event};
         let arg = |name: &str| args.get(name).map_or("", String::as_str);
+        if arg("continuation-token").is_empty() {
+            self.seen_tokens.lock().unwrap().clear()
+        }
         let mut reader = Reader::from_reader(data);
         reader.config_mut().trim_text(true);
         reader.config_mut().expand_empty_elements = true;

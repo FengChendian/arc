@@ -20,6 +20,9 @@ struct Meter {
     moved: u64,
 }
 impl Control {
+    pub fn is_partial(&self) -> bool {
+        self.partial.load(Ordering::Acquire)
+    }
     pub fn check(&self) -> Result<()> {
         match self.stop.load(Ordering::Acquire) {
             1 => Err(SyncError::Paused),
@@ -114,6 +117,14 @@ impl SyncJob {
     pub fn run(mut self, report: impl FnMut(usize, usize, &str)) -> Binding {
         if self.binding.detach {
             let result = (|| {
+                if self.binding.tracks.values().any(|t| {
+                    t.blocked.is_some()
+                        || t.flight.is_some()
+                        || t.applying.is_some()
+                        || t.conflict.is_some()
+                }) {
+                    return Err(SyncError::Message("请先处理未完成的写入和冲突，再解除绑定"));
+                }
                 self.binding.detach_lock = Some(self.binding.lock_directory(true)?.into());
                 self.binding.disconnect(&self.storage, report)
             })();
@@ -126,8 +137,8 @@ impl SyncJob {
             }
             return self.binding;
         }
-        // A restored warning must not authorize uploading the copy on startup.
-        // Still reconnect so the user can open the cloud file for comparison.
+        // A restored deletion review must not start writing on launch.
+        // Keep the provider available for the user's inspection.
         #[cfg(windows)]
         if let Check::ConnectOnly(message) = self.check {
             let b = &mut self.binding;
@@ -299,7 +310,9 @@ impl Binding {
         self.error = None;
         // The file list stays visible while the worker owns the potentially large snapshot.
         let versions = std::mem::take(&mut self.versions);
+        let tracks = std::mem::take(&mut self.tracks);
         Self {
+            tracks,
             versions,
             ..self.clone()
         }
@@ -325,6 +338,7 @@ impl Binding {
         let result = self.load_snapshot().and_then(|_guard| {
             #[cfg(windows)]
             self.connect_drive(storage, self.drive_id)?;
+            self.control.check()?;
             // Drain before examining any paths. Saves during this run stay queued.
             #[cfg(windows)]
             let scope = {
@@ -350,17 +364,10 @@ impl Binding {
             if scope.as_ref().is_some_and(|keys| keys.is_empty()) {
                 return Ok(());
             }
-            changed |= self.conflict_copy.take().is_some();
+            let tree = self.capture_tree(scope, &mut current)?;
             let result = run(storage, async |op| {
-                self.transfer(
-                    &op,
-                    scope,
-                    &mut current,
-                    &recycle,
-                    &mut report,
-                    &mut changed,
-                )
-                .await
+                self.transfer(&op, tree, &mut current, &recycle, &mut report, &mut changed)
+                    .await
             });
             // Preserve partial results on failure, but avoid rewriting idle snapshots.
             if changed {
@@ -374,6 +381,7 @@ impl Binding {
         }
         self.control.rows.lock().unwrap().take();
         self.approved = None;
+        self.decision = None;
         self.retryable = result.is_err_and(SyncError::retryable);
         self.failures = if self.retryable {
             self.failures.saturating_add(1)

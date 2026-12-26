@@ -106,12 +106,17 @@ impl Transfer<'_> {
         size: u64,
         digest: &str,
         base: Option<&str>,
+        dispatch: Option<&mut history::Dispatch<'_>>,
     ) -> Result<String> {
         let storage = &self.op.storage;
         let (url, signer) = if let Some(oss) = &self.op.oss {
             // Avoid sending a whole file to a bucket that cannot commit it safely.
             // Check again at completion because uploads may span multiple runs.
-            let guard = oss.prepare(self.op, key, base).await?;
+            let guard = if dispatch.is_some() && base.is_some() {
+                oss::WriteGuard::Journal
+            } else {
+                oss.prepare(self.op, key, base).await?
+            };
             self.control.check()?;
             (oss.url(key), UploadSigner::Oss(oss, guard))
         } else {
@@ -207,10 +212,15 @@ impl Transfer<'_> {
             }
             xml.push_str("</CompleteMultipartUpload>");
             if let UploadSigner::Oss(oss, initial) = &client.signer {
-                if oss.prepare(self.op, key, base).await? != *initial {
+                if *initial != oss::WriteGuard::Journal
+                    && oss.prepare(self.op, key, base).await? != *initial
+                {
                     return Err(CONFLICT);
                 }
                 self.control.check()?;
+            }
+            if let Some(d) = dispatch {
+                d.send(self.op).await?;
             }
             let res = client
                 .send("POST", &q, xml.into_bytes(), Some(base))

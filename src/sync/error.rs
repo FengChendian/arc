@@ -38,7 +38,7 @@ impl SyncError {
             Self::Expired => "分片上传已过期，请重新同步",
             Self::Network => "云端请求失败，请检查网络、服务地址和区域",
             Self::Busy => "文件正在使用或已再次修改",
-            Self::Conflict => "两端文件均有更改，已停止同步以避免覆盖",
+            Self::Conflict => "两端文件均有更改，请选择要保留的内容",
             Self::InvalidPath => "文件路径无效、含链接或存在同名冲突，请检查目录",
             Self::Local => "无法访问本地目录，请检查路径和读写权限",
             Self::Recycle => "无法将本地文件移入系统回收站，已停止同步",
@@ -50,7 +50,14 @@ impl SyncError {
         }
     }
     pub(super) fn retryable(self) -> bool {
-        matches!(self, Self::Network | Self::Busy | Self::Expired)
+        matches!(
+            self,
+            Self::Network
+                | Self::Busy
+                | Self::Expired
+                | super::history::RETRY
+                | super::history::WAIT
+        )
     }
 }
 pub(super) fn remote(e: opendal::Error) -> SyncError {

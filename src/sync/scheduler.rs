@@ -17,14 +17,14 @@ impl Binding {
                 .is_none_or(|last| now.duration_since(last) >= self.schedule.interval())
     }
 
-    pub(super) fn drive_due(&self, now: Instant) -> bool {
+      pub(super) fn drive_due(&self, now: Instant) -> bool {
         if self.paused || self.progress.is_some() {
             return false;
         }
         if self.last_attempt.is_none() {
             return true;
         }
-        if self.error.is_some() {
+        if self.error.is_some() && !self.has_conflicts_only() {
             return self.retryable && self.backoff_elapsed(now);
         }
         #[cfg(windows)]

@@ -4,12 +4,8 @@ use super::*;
 #[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
 fn periodic_checks_stay_disabled_and_idle_checks_do_not_rewrite_snapshots() {
     let dir = Root::new();
-    let (storage, rx) = server(vec![
-        (OK, object("empty/", "marker", 0)),
-        (OK, listing_for("empty/", "")),
-        (OK, listing_for("empty/", "")),
-    ]);
-    let mut binding = Binding::prepare(&storage, "empty", dir.path(), &[]).unwrap();
+    let (storage, bucket) = seeded(&[]);
+    let mut binding = Binding::prepare(&storage, "docs", dir.path(), &[]).unwrap();
     binding.sync(&storage);
     assert_eq!(binding.status(), Status::Done);
     let mut json = serde_json::to_value(&binding).unwrap();
@@ -31,15 +27,14 @@ fn periodic_checks_stay_disabled_and_idle_checks_do_not_rewrite_snapshots() {
     manual.sync(&storage);
     assert_eq!(manual.status(), Status::Done);
     assert_eq!(fs::metadata(record).unwrap().modified().unwrap(), old);
-    assert_eq!(rx.try_iter().count(), 3);
+    assert_eq!(bucket.lock().unwrap().writes.len(), 2);
 }
 
 #[test]
 #[cfg(windows)]
 #[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
 fn project_metadata_is_ignored_in_both_directions() {
-    let list = object("docs/.ArcSync/versions.json", "remote", 5);
-    let (storage, rx) = server(vec![(OK, list.clone()), (OK, list)]);
+    let (storage, bucket) = seeded(&[(".ArcSync/versions.json", "test")]);
     let dir = Root::new();
     let meta = dir.path().join(".arcsync");
     fs::create_dir(&meta).unwrap();
@@ -48,7 +43,14 @@ fn project_metadata_is_ignored_in_both_directions() {
     binding.sync(&storage);
     assert_eq!(binding.error, None);
     assert!(binding.files().is_empty());
-    assert_eq!(rx.try_iter().count(), 2);
+    assert!(
+        bucket
+            .lock()
+            .unwrap()
+            .writes
+            .iter()
+            .all(|p| p.ends_with("project.jsonl"))
+    );
     assert_eq!(fs::read(meta.join("private.txt")).unwrap(), b"local");
     let record = meta.join("versions.json");
     assert!(record.is_file());
@@ -64,13 +66,12 @@ fn project_metadata_is_ignored_in_both_directions() {
 fn directory_lock_blocks_other_sync_and_detach_until_released() {
     let dir = Root::new();
     let cfg = tempfile::tempdir().unwrap();
-    let list = many(&["a"]);
-    let (s, rx) = server(vec![(OK, list.clone()), (OK, list)]);
+    let (s, bucket) = seeded(&[("a", "test")]);
     let mut b = Binding::prepare(&s, "docs", dir.path(), &[]).unwrap();
     let guard = b.load_snapshot().unwrap();
     b.sync(&s);
     assert!(b.error.as_deref().unwrap().contains("另一个同步任务"));
-    assert_eq!(rx.try_iter().count(), 1);
+    assert_eq!(bucket.lock().unwrap().requests.len(), 1);
     let mut w = Workspace::load(Some(cfg.path().join("test.json")));
     let i = w.entries.len();
     w.add_entry(Kind::Project, "locked", "", Some(b)).unwrap();

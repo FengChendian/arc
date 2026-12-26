@@ -76,29 +76,31 @@ fn local_start_uploads_files_and_empty_folders_then_accepts_cloud_updates() {
     fs::write(dir.path().join("a"), "x").unwrap();
     fs::write(dir.path().join("skip.tmp"), "private").unwrap();
     fs::create_dir(dir.path().join("empty")).unwrap();
-    let marker = object("docs/", "marker", 0);
-    let (storage, rx) = server(vec![
-        (OK, marker.clone()),
-        (OK, marker),
-        (OK, String::new()),
-        (OK, String::new()),
-        (OK, many(&["a", "cloud"])),
-    ]);
+    let (storage, bucket) = serve();
     let mut b = upload(&storage, dir.path()).unwrap();
     b.sync(&storage);
     assert_eq!(b.error, None);
     assert!(!b.initializing);
     assert_eq!(b.versions.len(), 2);
-    assert!(b.versions.contains_key("empty/"));
-    assert_eq!(fs::read(dir.path().join("a")).unwrap(), b"x");
+    let (peer, mut p) = join(&storage);
+    fs::write(peer.path().join("cloud"), "remote").unwrap();
+    p.sync(&storage);
+    assert_eq!(p.error, None);
     b.sync(&storage);
     assert_eq!(b.error, None);
-    assert!(dir.path().join("cloud").is_file());
-    let calls: Vec<_> = rx.try_iter().collect();
-    assert_eq!(calls.len(), 5);
-    assert!(calls[2].starts_with("PUT /shared/docs/a ") && calls[2].ends_with('x'));
-    assert!(calls[3].starts_with("PUT /shared/docs/empty/ "));
-    assert!(calls[2..4].iter().all(|r| r.contains("if-none-match: *")));
+    assert_eq!(fs::read(dir.path().join("cloud")).unwrap(), b"remote");
+    let store = bucket.lock().unwrap();
+    assert_eq!(store.objects["docs/a"], b"x");
+    assert!(!store.objects.contains_key("docs/skip.tmp"));
+    assert!(store.objects["docs/empty/"].is_empty());
+    assert!(
+        store
+            .requests
+            .iter()
+            .filter(|r| r.starts_with("PUT /shared/docs/a ")
+                || r.starts_with("PUT /shared/docs/empty/ "))
+            .all(|r| r.contains("if-none-match"))
+    );
 }
 
 #[test]
@@ -108,28 +110,20 @@ fn interrupted_first_upload_resumes_without_recreating_the_drive() {
     let dir = Root::new();
     fs::write(dir.path().join("a"), "x").unwrap();
     fs::write(dir.path().join("b"), "y").unwrap();
-    let (storage, rx) = server(vec![
-        (OK, listing("")),
-        (OK, String::new()),
-        (OK, object("docs/", "marker", 0)),
-        (OK, String::new()),
-        ("503 Service Unavailable", String::new()),
-        (OK, many(&["a"])),
-        (OK, String::new()),
-    ]);
-    let mut binding = upload(&storage, dir.path()).unwrap();
-    binding.sync(&storage);
-    assert!(binding.error.is_some() && binding.initializing);
-    assert_eq!(binding.versions.len(), 1);
-    let mut resumed: Binding =
-        serde_json::from_value(serde_json::to_value(binding).unwrap()).unwrap();
-    resumed.sync(&storage);
+    let (s, bucket) = serve();
+    let mut b = upload(&s, dir.path()).unwrap();
+    bucket.lock().unwrap().fail = Some("PUT /shared/docs/.arcsync/history/b.jsonl".into());
+    b.sync(&s);
+    assert!(b.error.is_some() && b.initializing);
+    assert_eq!(b.versions.len(), 1);
+    let mut resumed: Binding = serde_json::from_value(serde_json::to_value(b).unwrap()).unwrap();
+    resumed.sync(&s);
     assert_eq!(resumed.error, None);
     assert!(!resumed.initializing);
     assert_eq!(resumed.versions.len(), 2);
-    let calls: Vec<_> = rx.try_iter().collect();
-    assert_eq!(calls.len(), 7);
-    assert!(calls[6].starts_with("PUT /shared/docs/b ") && calls[6].ends_with('y'));
+    let store = bucket.lock().unwrap();
+    assert_eq!(store.objects["docs/b"], b"y");
+    assert_eq!(store.writes.iter().filter(|p| *p == "docs/a").count(), 1);
 }
 
 #[test]
@@ -206,14 +200,7 @@ fn unsafe_or_unrelated_keys_never_reach_disk() {
 #[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
 fn empty_directory_markers_and_exclusions_round_trip() {
     let dir = Root::new();
-    let cloud = object("docs/sub/empty/", "dir", 0);
-    let (s, rx) = server(vec![
-        (OK, cloud.clone()),
-        (OK, cloud.clone()),
-        (OK, cloud.clone()),
-        (OK, String::new()),
-        (OK, cloud),
-    ]);
+    let (s, bucket) = seeded(&[("sub/empty/", "")]);
     let mut b = Binding::prepare(&s, "docs", dir.path(), &[])
         .unwrap()
         .with_excludes("*.tmp;build".into());
@@ -226,10 +213,11 @@ fn empty_directory_markers_and_exclusions_round_trip() {
     fs::write(dir.path().join("a.tmp"), "private").unwrap();
     b.sync(&s);
     assert_eq!(b.error, None);
-    let calls: Vec<_> = rx.try_iter().collect();
-    assert_eq!(calls.len(), 4);
-    assert!(calls[3].starts_with("PUT /shared/docs/new/ "));
-    assert!(calls[3].contains("if-none-match: *"));
+    assert!(bucket.lock().unwrap().objects["docs/new/"].is_empty());
+    let (peer, mut p) = join(&s);
+    fs::remove_dir(peer.path().join("new")).unwrap();
+    p.sync(&s);
+    assert_eq!(p.error, None);
     b.sync(&s);
     assert_eq!(b.error, None);
     assert!(!dir.path().join("new").exists());

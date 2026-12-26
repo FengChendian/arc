@@ -6,7 +6,7 @@ fn failed_schedule_save_rolls_back_during_a_job() {
     let dir = Root::new();
     let config = tempfile::tempdir().unwrap();
     let path = config.path().join("workspace.json");
-    let (storage, rx) = server(vec![(OK, object("docs/", "marker", 0)), (OK, listing(""))]);
+    let (storage, bucket) = seeded(&[]);
     let binding = Binding::prepare(&storage, "docs", dir.path(), &[]).unwrap();
     let mut workspace = Workspace::load(Some(path.clone()));
     workspace.storage.push(storage);
@@ -39,7 +39,13 @@ fn failed_schedule_save_rolls_back_during_a_job() {
             .settings_error
             .is_none()
     );
-    assert_eq!(rx.try_iter().count(), 2);
+    assert!(
+        bucket
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key("docs/.arcsync/project.jsonl")
+    );
 }
 
 #[test]
@@ -49,7 +55,7 @@ fn interval_changes_during_transfer_apply_to_the_next_run() {
     let dir = Root::new();
     let config = tempfile::tempdir().unwrap();
     let path = config.path().join("workspace.json");
-    let (storage, rx) = server(vec![(OK, object("docs/", "marker", 0)), (OK, listing(""))]);
+    let (storage, bucket) = seeded(&[]);
     let binding = Binding::prepare(&storage, "docs", dir.path(), &[]).unwrap();
     let mut workspace = Workspace::load(Some(path.clone()));
     workspace.storage.push(storage);
@@ -86,7 +92,13 @@ fn interval_changes_during_transfer_apply_to_the_next_run() {
     assert!(b.local_check_only(due - Duration::from_secs(1)));
     assert!(!b.local_check_only(due));
     assert!(b.drive_due(due));
-    assert_eq!(rx.try_iter().count(), 2);
+    assert!(
+        bucket
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key("docs/.arcsync/project.jsonl")
+    );
 }
 
 #[test]
@@ -97,8 +109,7 @@ fn pause_and_cancel_stop_work_and_persist_until_manual_resume() {
         let dir = Root::new();
         let config = tempfile::tempdir().unwrap();
         let config = config.path().join("workspace.json");
-        let list = many(&["a"]);
-        let (s, rx) = server(vec![(OK, list.clone()), (OK, list.clone()), (OK, list)]);
+        let (s, bucket) = seeded(&[("a", "x")]);
         let b = Binding::prepare(&s, "docs", dir.path(), &[])
             .unwrap()
             .with_schedule(AUTOMATIC);
@@ -112,7 +123,13 @@ fn pause_and_cancel_stop_work_and_persist_until_manual_resume() {
         assert_eq!(result.files()[0].status, Status::Paused);
         assert_eq!(result.error.is_some(), cancel);
         w.finish_sync(index, result);
-        assert_eq!(rx.try_iter().count(), 2);
+        assert!(
+            bucket
+                .lock()
+                .unwrap()
+                .objects
+                .contains_key("docs/.arcsync/project.jsonl")
+        );
         drop(w);
         let mut w = Workspace::load(Some(config));
         w.storage.push(s);

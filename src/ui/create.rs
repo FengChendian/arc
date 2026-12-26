@@ -370,9 +370,9 @@ impl Render for CreateForm {
             "同步盘位置（本机 NTFS 空文件夹）"
         };
         let hint = if upload {
-            "云端一级文件夹必须为空，不存在时自动创建。首次上传后，修改和删除都会双向同步。"
+            "云端一级文件夹必须为空。原路径保存当前文件，.arcsync 只存元数据。修改和删除双向同步，请只通过 Arc 写入。"
         } else {
-            "云端文件按需下载。首次同步后，修改和删除都会双向同步。两端同时修改时会另存本地副本。"
+            "云端文件按需下载。首次接入普通目录会读取文件建立哈希索引。发生冲突时保留两端内容，等待你选择。"
         };
         let direction = |id: &'static str, label: &'static str, mode: StartMode, active: bool| {
             Button::new(id)
