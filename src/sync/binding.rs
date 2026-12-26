@@ -1,10 +1,19 @@
 use super::*;
+
 fn same_endpoint(a: &str, b: &str) -> bool {
     match (url::Url::parse(a), url::Url::parse(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
     }
 }
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Origin {
+    #[default]
+    Cloud,
+    Local,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Binding {
     pub(crate) drive_id: Uuid,
@@ -43,9 +52,9 @@ pub struct Binding {
     #[serde(skip)]
     pub(super) pending: BTreeMap<String, (u64, Status)>,
     #[serde(skip)]
-    pub(super) approved: Option<reconcile::DeletePlan>,
+    pub(super) approved: Option<deletion::DeletePlan>,
     #[serde(skip)]
-    pub(super) delete_review: reconcile::DeletePlan,
+    pub(super) delete_review: deletion::DeletePlan,
     #[serde(skip)]
     pub(super) tracks: BTreeMap<String, history::Track>,
     #[serde(skip)]

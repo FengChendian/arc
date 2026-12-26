@@ -105,10 +105,11 @@ pub(super) fn ensure_filter(path: &Path, id: Uuid) -> Result<()> {
     if !registered_filter(path, id)? {
         let root = wide(path);
         let identity = id.as_bytes();
+        let version = windows::core::HSTRING::from(env!("CARGO_PKG_VERSION"));
         let registration = CF_SYNC_REGISTRATION {
             StructSize: size_of::<CF_SYNC_REGISTRATION>() as u32,
             ProviderName: windows_sys::core::w!("Arc"),
-            ProviderVersion: windows_sys::core::w!("0.1.0"),
+            ProviderVersion: version.as_ptr(),
             SyncRootIdentity: identity.as_ptr().cast(),
             SyncRootIdentityLength: 16,
             ..Default::default()

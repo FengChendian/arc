@@ -1,14 +1,15 @@
 //! Windows on-demand drives.
 mod binding;
+mod conflict;
+mod deletion;
 #[cfg(windows)]
 mod drive;
 mod error;
 mod history;
-pub use history::Choice;
 mod job;
 mod local;
-mod model;
 mod oss;
+mod progress;
 mod reconcile;
 mod remote;
 mod scheduler;
@@ -17,21 +18,27 @@ mod snapshot;
 mod tests;
 mod transfer;
 
+pub use binding::{Binding, Origin};
+pub use error::SyncError;
+pub use history::Choice;
 pub use job::{SyncJob, SyncProgress, progress_channel};
-pub use model::{Origin, Status, SyncFile, SyncSchedule};
-pub use scheduler::AUTO_SYNC_POLL_INTERVAL;
+pub use progress::{Status, SyncFile};
+pub use remote::directories;
+pub use scheduler::{AUTO_SYNC_POLL_INTERVAL, SyncSchedule};
 
 use crate::{
     cloud::{self, Storage},
     workspace::Workspace,
 };
+use error::*;
 use futures_lite::StreamExt;
 #[cfg(test)]
 use local::{hash, local_files};
 use local::{modified, valid_component};
-use model::Version;
 use opendal::{ErrorKind, Operator};
+use remote::{Session, run};
 use serde::{Deserialize, Serialize};
+use snapshot::Version;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -40,9 +47,3 @@ use std::{
 };
 use transfer::Transfer;
 use uuid::Uuid;
-
-pub use binding::Binding;
-pub use error::SyncError;
-use error::*;
-pub use remote::directories;
-use remote::{Session, run};

@@ -1,6 +1,4 @@
-use super::{
-    Binding, LOCAL, Result, SyncError, UNSAFE, Version, local::is_link, reconcile::DeletePlan,
-};
+use super::{Binding, LOCAL, Result, SyncError, UNSAFE, deletion::DeletePlan, local::is_link};
 use crate::workspace::Workspace;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -8,6 +6,7 @@ use std::{
     fs,
     io::{self, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 use uuid::Uuid;
 
@@ -18,6 +17,15 @@ const WRITE: &str = "无法保存项目同步记录，请检查 .arcsync 的写�
 
 pub(super) fn reserved(key: &str) -> bool {
     key.split('/').next().unwrap().eq_ignore_ascii_case(DIR)
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Version {
+    pub digest: String,
+    pub etag: String,
+    pub size: u64,
+    #[serde(default)]
+    pub modified: Option<SystemTime>,
 }
 
 #[derive(Serialize, Deserialize)]

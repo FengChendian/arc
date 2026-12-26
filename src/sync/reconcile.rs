@@ -1,131 +1,17 @@
 //! Reconcile observed local edits with committed cloud tips. Absence alone
 //! never authorizes removing a remote or local file.
 use super::*;
-use history::{BAD, Conflict, Content, Decision, Intent, Log, Plan, Step, Track};
+use history::{BAD, Content, Intent, Log, Plan, Step, Track};
 use remote::Objects;
 
-pub(super) type DeletePlan = Vec<(String, Origin, String)>;
-
-type Issue = (String, String, Vec<(Choice, &'static str)>);
-struct Work {
-    key: String,
-    log: Log,
-    plan: Plan,
+pub(super) struct Work {
+    pub(super) key: String,
+    pub(super) log: Log,
+    pub(super) plan: Plan,
     choice: Option<Choice>,
 }
 
 impl Binding {
-    pub(super) fn review_message(&self) -> Option<String> {
-        self.deletion_list()
-            .map(|_| SyncError::ConfirmDeletes.to_string())
-    }
-    pub fn deletion_list(&self) -> Option<&[(String, Origin, String)]> {
-        (!self.delete_review.is_empty()).then_some(&self.delete_review)
-    }
-    pub fn approve_deletes(&mut self) -> bool {
-        if self.progress.is_some() || self.delete_review.is_empty() {
-            return false;
-        }
-        self.approved = Some(self.delete_review.clone());
-        true
-    }
-    pub fn issues(&self) -> Vec<Issue> {
-        let describe = |s: &Step| {
-            let label = match &s.content {
-                Content::File { sha256, size } => {
-                    format!("{size} B · {}", sha256.get(..12).unwrap_or("?"))
-                }
-                Content::Deleted => "已删除".into(),
-                Content::Dir => "目录".into(),
-            };
-            format!("{label} · {} · {}", &s.device.to_string()[..8], s.at)
-        };
-        self.tracks
-            .values()
-            .filter_map(|t| {
-                if let Some(i) = &t.blocked {
-                    return Some((
-                        t.key.clone(),
-                        format!(
-                            "设备 {} 写入未结束 · {}",
-                            i.device,
-                            describe(i.steps.last()?)
-                        ),
-                        vec![(Choice::Recover, "核对并恢复")],
-                    ));
-                }
-                let c = t.conflict.as_ref()?;
-                let ancestor = t.base.as_ref().map_or_else(
-                    || "无共同版本".to_string(),
-                    |h| format!("共同版本 {}", &h.step.rev.to_string()[..8]),
-                );
-                let mut options = Vec::new();
-                if !c.local.content.deleted()
-                    && !c.remote.content.deleted()
-                    && !t.key.ends_with('/')
-                {
-                    options.push((Choice::Both, "全部保留"))
-                }
-                options.push((
-                    Choice::Local,
-                    if c.local.content.deleted() {
-                        "确认删除云端"
-                    } else {
-                        "保留本地"
-                    },
-                ));
-                options.push((
-                    Choice::Cloud,
-                    if c.remote.content.deleted() {
-                        "确认删除本地"
-                    } else {
-                        "保留云端"
-                    },
-                ));
-                if matches!(c.remote.content, Content::File { .. }) {
-                    options.push((Choice::Download, "另存云端文件"))
-                }
-                Some((
-                    t.key.clone(),
-                    format!(
-                        "{ancestor}\n本地（尚未上传） {}\n云端 {}",
-                        describe(&c.local),
-                        describe(&c.remote)
-                    ),
-                    options,
-                ))
-            })
-            .collect()
-    }
-    pub(crate) fn resolution(&self, key: &str, choice: Choice) -> Option<Decision> {
-        if self.progress.is_some() {
-            return None;
-        }
-        let t = self.tracks.get(key)?;
-        let (local, remote) = match (&t.conflict, &t.blocked, choice) {
-            (_, Some(i), Choice::Recover) => (i.op, i.op),
-            (Some(c), None, _)
-                if matches!(choice, Choice::Local | Choice::Cloud | Choice::Both) =>
-            {
-                (c.local.rev, c.remote.rev)
-            }
-            _ => return None,
-        };
-        Some(Decision {
-            key: key.into(),
-            local,
-            remote,
-            choice,
-        })
-    }
-    pub(crate) fn choose(&mut self, d: Decision) -> bool {
-        if self.resolution(&d.key, d.choice).as_ref() != Some(&d) {
-            return false;
-        }
-        self.decision = Some(d);
-        true
-    }
-
     // No cloud calls before capturing the actual work-tree base.
     pub(super) fn capture_tree(
         &mut self,
@@ -250,9 +136,9 @@ impl Binding {
         }
         let old_tag = t.seen_tag.clone();
         let mut log = history::read_log(io.op, &self.prefix, repo, t, stat).await?;
-        let decision = self.decision.as_ref().filter(|d| d.key == key);
-        let manual = decision.is_some_and(|d| {
-            d.choice == Choice::Recover
+        let manual = self.decision.as_ref().is_some_and(|d| {
+            d.key == key
+                && d.choice == Choice::Recover
                 && log.graph.pending.as_ref().is_some_and(|i| i.op == d.local)
         });
         let recovering = log.graph.pending.is_some() || t.flight.is_some() || t.blocked.is_some();
@@ -310,90 +196,13 @@ impl Binding {
                 ..Default::default()
             };
         }
-        let mut choice = None;
-        if plan == Plan::Conflict {
-            let local = t.tip().ok_or(BAD)?.clone();
-            let remote = log.graph.head.as_ref().ok_or(BAD)?.step.clone();
-            if t.conflict
-                .as_ref()
-                .is_none_or(|c| c.local != local || c.remote != remote)
-            {
-                t.conflict = Some(Conflict {
-                    local: local.clone(),
-                    remote: remote.clone(),
-                    copy: None,
-                });
-                t.save(dir)?;
-            }
-            choice = decision
-                .filter(|d| d.local == local.rev && d.remote == remote.rev)
-                .map(|d| d.choice);
-        } else if t.conflict.take().is_some() {
-            t.save(dir)?
-        }
+        let choice = t.update_conflict(dir, plan, &log.graph, self.decision.as_ref())?;
         Ok(Work {
             key,
             log,
             plan,
             choice,
         })
-    }
-
-    fn review(
-        &mut self,
-        works: &[Work],
-        files: &BTreeSet<String>,
-        objects: &Objects,
-        changed: &mut bool,
-    ) -> Result<()> {
-        let mut deletes = vec![];
-        let mut excluded = false;
-        for w in works {
-            let t = &self.tracks[&w.key];
-            let local = t.tip();
-            let remote = w.log.graph.head.as_ref().map(|h| &h.step);
-            let side = match (w.plan, local, remote) {
-                (Plan::Push, Some(l), Some(r)) if l.content.deleted() && !r.content.deleted() => {
-                    Origin::Cloud
-                }
-                (Plan::Pull, Some(l), Some(r)) if !l.content.deleted() && r.content.deleted() => {
-                    Origin::Local
-                }
-                _ => continue,
-            };
-            excluded |= t.excluded;
-            deletes.push((
-                w.key.clone(),
-                side,
-                format!("{}:{}", local.unwrap().rev, remote.unwrap().rev),
-            ));
-        }
-        let n = deletes.len();
-        let clear = files.is_empty()
-            || objects.is_empty()
-            || (deletes.iter().any(|(k, _, _)| !k.ends_with('/'))
-                && (files.iter().all(|k| k.ends_with('/'))
-                    || objects.keys().all(|k| k.ends_with('/'))));
-        let review = self.approved.as_ref().map_or(
-            excluded
-                || !self.delete_review.is_empty()
-                || clear
-                || n >= 10
-                || (n >= 3 && 10 * n >= self.versions.len() * 3),
-            |old| old != &deletes,
-        );
-        if n != 0 && review {
-            if self.delete_review != deletes {
-                self.delete_review = deletes;
-                *changed = true
-            }
-            return Err(SyncError::ConfirmDeletes);
-        }
-        if !self.delete_review.is_empty() {
-            self.delete_review.clear();
-            *changed = true
-        }
-        Ok(())
     }
 
     pub(super) async fn transfer(
@@ -531,7 +340,7 @@ impl Binding {
             return Err(history::RETRY);
         }
         if !partial {
-            self.review(&works, &files, &objects, changed)?
+            self.review_deletes(&works, &files, &objects, changed)?
         }
         // A destination must be durable before source deletion, children before parents.
         let deleting = |w: &Work| match w.plan {
@@ -625,109 +434,6 @@ impl Binding {
         Ok(())
     }
 
-    async fn save_copy(
-        &mut self,
-        io: &Transfer<'_>,
-        dir: &Path,
-        t: &mut Track,
-        keys: &BTreeSet<String>,
-    ) -> Result<String> {
-        let path = self.local.join(&t.key);
-        let conflict = t.conflict.as_mut().ok_or(BAD)?;
-        let digest = conflict.local.content.clone();
-        let name = match &conflict.copy {
-            Some(name) => name.clone(),
-            None => {
-                let name = drive::conflict_name(&t.key, std::time::SystemTime::now(), |name| {
-                    Ok(keys.iter().any(|k| {
-                        k.eq_ignore_ascii_case(name)
-                            || k.to_lowercase()
-                                .starts_with(&format!("{name}/").to_lowercase())
-                    }) || self.local.join(name).try_exists().map_err(|_| LOCAL)?)
-                })?;
-                if local::Rules::parse(&self.excludes)?.excludes(&name) {
-                    return Err("冲突副本会被排除，请先调整排除规则".into());
-                }
-                conflict.copy = Some(name.clone());
-                t.save(dir)?;
-                name
-            }
-        };
-        if !name.split('/').all(valid_component)
-            || snapshot::reserved(&name)
-            || Path::new(&name).parent() != Path::new(&t.key).parent()
-        {
-            return Err(UNSAFE);
-        }
-        let dest = self.local.join(&name);
-        // Materialize the approved copy first. A crash while uploading it must
-        // never turn a missing, not-yet-created local path into a deletion.
-        if !dest.try_exists().map_err(|_| LOCAL)? {
-            let mut staged = tempfile::NamedTempFile::new_in(self.local.parent().ok_or(UNSAFE)?)
-                .map_err(|_| LOCAL)?;
-            let mut source = fs::File::open(&path).map_err(|_| DRIVE_BUSY)?;
-            std::io::copy(&mut source, &mut staged).map_err(|_| LOCAL)?;
-            staged.as_file().sync_all().map_err(|_| LOCAL)?;
-            if self.control.digest(staged.path())? != digest.digest() {
-                return Err(DRIVE_BUSY);
-            }
-            staged.persist_noclobber(&dest).map_err(|_| RETRY_COPY)?;
-        }
-        let full = format!("{}{name}", self.prefix);
-        let mut copy = self
-            .tracks
-            .remove(&name)
-            .unwrap_or_else(|| Track::new(&name));
-        let result = async {
-            let stat = io
-                .op
-                .object(&history::journal_key(&self.prefix, &name))
-                .await?;
-            let mut log = history::read_log(
-                io.op,
-                &self.prefix,
-                self.repo.ok_or(BAD)?,
-                &mut copy,
-                stat.as_ref(),
-            )
-            .await?;
-            history::recover(io, &full, dir, &mut copy, &mut log, self.drive_id, false).await?;
-            if drive::capture(&dest, &mut copy, self.repo, &self.control)? != digest {
-                return Err(RETRY_COPY);
-            }
-            let h = if let Some(h) = log.graph.head.clone() {
-                if h.step.content != digest || !h.matches(io.op.object(&full).await?.as_ref()) {
-                    return Err(RETRY_COPY);
-                }
-                h
-            } else {
-                if io.op.object(&full).await?.is_some() {
-                    return Err(RETRY_COPY);
-                }
-                copy.observe(digest, self.drive_id);
-                let intent = Intent {
-                    op: Uuid::new_v4(),
-                    device: self.drive_id,
-                    base: None,
-                    before: None,
-                    steps: copy.pending.clone(),
-                    copy: None,
-                };
-                history::publish(io, &full, &dest, dir, &mut copy, &mut log, intent).await?
-            };
-            copy.applying = Some(h.clone());
-            copy.save(dir)?;
-            drive::apply(self, &copy, &h, &|_| Err(RECYCLE))?;
-            self.versions.insert(name.clone(), h.live().ok_or(BAD)?);
-            copy.accept(h);
-            copy.save(dir)?;
-            Ok(name.clone())
-        }
-        .await;
-        self.tracks.insert(name, copy);
-        result
-    }
-
     async fn execute(
         &mut self,
         io: &Transfer<'_>,
@@ -754,7 +460,7 @@ impl Binding {
         }
         let mut copy = None;
         if w.choice == Some(Choice::Both) {
-            copy = Some(self.save_copy(io, dir, t, keys).await?)
+            copy = Some(self.save_conflict_copy(io, dir, t, keys).await?)
         }
         let h = if matches!(w.plan, Plan::Pull | Plan::Idle) {
             let h = w.log.graph.head.clone().ok_or(BAD)?;
@@ -817,7 +523,6 @@ impl Binding {
         applied
     }
 }
-const RETRY_COPY: SyncError = SyncError::Message("冲突副本路径已变化，已保留原文件，请核对副本");
 
 fn local_entries(tree: local::Tree, objects: &Objects) -> BTreeSet<String> {
     let mut files = tree.files;
