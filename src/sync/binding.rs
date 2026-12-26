@@ -104,7 +104,7 @@ impl Workspace {
 }
 
 impl Binding {
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "sandbox")))]
     pub fn prepare(
         storage: &Storage,
         directory: &str,
@@ -135,6 +135,10 @@ impl Binding {
         if !local.is_absolute() {
             return Err("请选择本地目录".into());
         }
+        #[cfg(feature = "sandbox")]
+        let drive_id = crate::sandbox::check_tree(local)?;
+        #[cfg(not(feature = "sandbox"))]
+        let drive_id = Uuid::new_v4();
         let local = local.canonicalize().map_err(|_| LOCAL)?;
         if local
             .join(snapshot::DIR)
@@ -179,7 +183,7 @@ impl Binding {
             op.prepare_directory(&prefix, initial_source).await
         })?;
         Ok(Self {
-            drive_id: Uuid::new_v4(),
+            drive_id,
             #[cfg(windows)]
             connection: None,
             storage_id,
@@ -258,7 +262,7 @@ impl Binding {
     pub fn validate_excludes(text: &str) -> Result<()> {
         local::Rules::parse(text).map(|_| ())
     }
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "sandbox")))]
     pub fn with_excludes(mut self, text: String) -> Self {
         self.excludes = text;
         self

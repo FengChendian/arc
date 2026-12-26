@@ -23,6 +23,7 @@ pub(crate) fn lock_file(path: &Path) -> io::Result<fs::File> {
 }
 
 impl Workspace {
+    #[cfg(not(feature = "sandbox"))]
     pub fn local() -> io::Result<Self> {
         let file = if cfg!(feature = "demo") {
             "demo.json"
@@ -35,6 +36,21 @@ impl Workspace {
         Ok(workspace)
     }
 
+    #[cfg(feature = "sandbox")]
+    pub(crate) fn sandbox(directory: &Path) -> io::Result<Self> {
+        // Never reopen a workspace, even if a previous sandbox crashed.
+        fs::create_dir(directory)?;
+        let path = directory.join("workspace.json");
+        let lock = fs::File::create_new(path.with_extension("lock"))?;
+        lock.try_lock()?;
+        let mut workspace = Self::empty(path, lock);
+        workspace
+            .update_storage(None, Some(crate::sandbox::profile()))
+            .map_err(io::Error::other)?;
+        Ok(workspace)
+    }
+
+    #[cfg(any(test, not(feature = "sandbox")))]
     pub(super) fn hide_legacy_unbound(&mut self) {
         self.legacy_unbound.extend(
             self.entries
@@ -47,6 +63,12 @@ impl Workspace {
         Self::open(path.unwrap()).unwrap()
     }
 
+    #[cfg(all(test, feature = "sandbox"))]
+    pub(crate) fn try_load(path: PathBuf) -> io::Result<Self> {
+        Self::open(path)
+    }
+
+    #[cfg(any(test, not(feature = "sandbox")))]
     pub(super) fn open(path: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
         let lock = lock_file(&path.with_extension("lock")).map_err(|e| {
@@ -63,25 +85,37 @@ impl Workspace {
                 Err(err) => Err(err),
             }
         }
-        let result = read(&path);
-        let storage = read(&path.with_extension("s3.json"));
+        let result = read::<super::Entry>(&path);
+        let storage = read::<Storage>(&path.with_extension("s3.json"));
+        let mut workspace = Self::empty(path, lock);
+        workspace.storage_load_failed = storage.is_err();
+        workspace.storage.extend(storage.unwrap_or_default());
+        workspace.load_failed = result.is_err();
+        workspace.entries.extend(result.unwrap_or_default());
+        #[cfg(feature = "sandbox")]
+        for (_, binding) in workspace.bindings() {
+            crate::sandbox::check_root(&binding.local).map_err(io::Error::other)?;
+        }
+        workspace.restore_bindings();
+        Ok(workspace)
+    }
+
+    fn empty(path: PathBuf, lock: fs::File) -> Self {
         let mut workspace = Self {
             path,
             _lock: lock,
-            storage_load_failed: storage.is_err(),
-            storage: storage.unwrap_or_default(),
+            storage_load_failed: false,
+            storage: Vec::new(),
             entries: Vec::new(),
             legacy_unbound: Vec::new(),
             local_start: 0,
             task: None,
-            load_failed: result.is_err(),
+            load_failed: false,
         };
         #[cfg(feature = "demo")]
         crate::demo::populate(&mut workspace);
         workspace.local_start = workspace.entries.len();
-        workspace.entries.extend(result.unwrap_or_default());
-        workspace.restore_bindings();
-        Ok(workspace)
+        workspace
     }
 
     pub fn update_storage(
@@ -114,6 +148,10 @@ impl Workspace {
             }
             if value.access_key_id.is_empty() || value.access_key_secret.is_empty() {
                 return Err("请填写 Access Key ID 和 Access Key Secret");
+            }
+            #[cfg(feature = "sandbox")]
+            if !crate::sandbox::is_mock(&value) {
+                return Err("隔离测试仅支持内置模拟服务和测试凭据");
             }
             // Stage a separate credential so a failed file write leaves the old pair intact.
             new_id = Some(credentials::save(&value)?);

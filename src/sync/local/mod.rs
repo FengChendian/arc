@@ -92,7 +92,7 @@ impl Rules {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "sandbox")))]
 pub fn local_files(base: &Path) -> Result<BTreeSet<String>> {
     walk(base, |_| Ok(false), &Rules(Vec::new()), &Default::default()).map(|t| t.files)
 }
@@ -148,7 +148,7 @@ pub(super) fn walk(
     Ok(tree)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "sandbox")))]
 pub fn hash(path: &Path) -> Result<String> {
     super::job::Control::default().digest(path)
 }

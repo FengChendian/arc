@@ -182,3 +182,39 @@ impl Transfer<'_> {
         Ok(hex::encode(digest.finalize()))
     }
 }
+
+#[cfg(all(test, feature = "sandbox"))]
+#[test]
+fn sandbox_transfers_use_the_mock_for_single_and_multipart_uploads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample.bin");
+    let mut profile = crate::sandbox::profile();
+    profile.bucket = Uuid::new_v4().to_string();
+    run(&profile, async |op| {
+        let control = Control::default();
+        let transfer = Transfer {
+            op: &op,
+            control: &control,
+            cache: dir.path(),
+        };
+        op.prepare_directory("data/", Origin::Local).await?;
+        let key = "data/sample.bin";
+        let mut version = None;
+        for size in [10, CHUNK + 1] {
+            fs::write(&path, vec![0x42; size]).unwrap();
+            let uploaded = transfer
+                .upload(key, &path, version.as_deref(), None)
+                .await?;
+            assert_eq!(uploaded.size, size as u64);
+            assert_eq!(
+                transfer
+                    .remote_digest(key, &uploaded.etag, uploaded.size)
+                    .await?,
+                uploaded.digest
+            );
+            version = Some(uploaded.etag);
+        }
+        Ok(())
+    })
+    .unwrap();
+}

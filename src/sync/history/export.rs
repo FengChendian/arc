@@ -31,6 +31,8 @@ impl Workspace {
 }
 impl Export {
     pub(crate) fn save(self, dest: &Path) -> Result<()> {
+        #[cfg(feature = "sandbox")]
+        crate::sandbox::check_export(dest)?;
         let dir = dest
             .parent()
             .ok_or(UNSAFE)?

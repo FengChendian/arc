@@ -11,6 +11,8 @@ pub(super) use files::{apply, capture, conflict_name, identity_applied};
 
 use super::*;
 pub(super) use provider::Connection;
+#[cfg(feature = "sandbox")]
+pub(crate) use provider::unregister;
 use std::{
     fs::File,
     mem::{offset_of, size_of_val},
@@ -26,7 +28,7 @@ fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
-pub(super) fn validate_root(path: &Path) -> Result<()> {
+fn validate_volume(path: &Path) -> Result<()> {
     use std::path::{Component, Prefix};
     const REQUIRED: &str = "请选择本机 NTFS 卷上的文件夹";
     if path.parent().is_none() {
@@ -57,6 +59,38 @@ pub(super) fn validate_root(path: &Path) -> Result<()> {
     if ok == 0 || !String::from_utf16_lossy(&name).starts_with("NTFS\0") {
         return Err(REQUIRED.into());
     }
+    Ok(())
+}
+
+#[cfg(feature = "sandbox")]
+pub(crate) fn validate_sandbox_parent(path: &Path) -> Result<PathBuf> {
+    validate_volume(path)?;
+    let resolved = path.canonicalize().map_err(|_| LOCAL)?;
+    validate_volume(&resolved)?;
+    // Only the two explicit "not a sync root" results are safe. An access
+    // error or unavailable Cloud Files service must not authorize a write.
+    if provider::registered_filter(&resolved, Uuid::nil())? {
+        return Err(UNSAFE);
+    }
+    Ok(resolved)
+}
+
+#[cfg(feature = "sandbox")]
+pub(crate) fn check_sandbox_file(path: &Path) -> Result<()> {
+    // Inspect the entry itself, without following a reparse point or reading data.
+    let file = attributes(path)?;
+    state(&file)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+        || info.nNumberOfLinks != 1
+    {
+        return Err(UNSAFE);
+    }
+    Ok(())
+}
+
+pub(super) fn validate_root(path: &Path) -> Result<()> {
+    validate_volume(path)?;
     let mut info = CF_SYNC_ROOT_BASIC_INFO::default();
     if unsafe {
         CfGetSyncRootInfoByPath(
@@ -83,7 +117,7 @@ fn check(hr: i32, error: SyncError) -> Result<()> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "sandbox")))]
 pub(super) fn directory_synced(path: &Path) -> bool {
     matches!(directory_status(&attributes(path).unwrap()), Ok(Some(true)))
 }

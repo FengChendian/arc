@@ -125,7 +125,7 @@ pub(in crate::sync) fn stage<'a>(cache: &Path, path: &'a Path, file: File) -> Re
 impl Staged<'_> {
     // Leave the recovery directory in place until both names are accounted for.
     // A crash must not turn an interrupted rename into a cloud deletion.
-    #[cfg(all(windows, test))]
+    #[cfg(all(windows, test, not(feature = "sandbox")))]
     pub(in crate::sync) fn keep_as(
         self,
         target: &Path,

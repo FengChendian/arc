@@ -117,7 +117,11 @@ impl CreateForm {
                 Kind::Library => "例如「研究文献」",
             }),
             description: input("选填"),
-            local: input("选择或输入本地文件夹路径"),
+            local: input(if cfg!(feature = "sandbox") {
+                "点击右侧按钮生成独立目录"
+            } else {
+                "选择或输入本地文件夹路径"
+            }),
             excludes: input("选填，如 *.tmp; target; logs/**"),
             interval: input("1–1440"),
         };
@@ -160,6 +164,18 @@ impl CreateForm {
         .detach();
     }
 
+    #[cfg(feature = "sandbox")]
+    fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match crate::sandbox::new_folder(self.mode != StartMode::FromCloud) {
+            Ok(path) => self.local.update(cx, |input, cx| {
+                input.set_value(path.to_string_lossy().into_owned(), window, cx)
+            }),
+            Err(_) => self.error = Some("无法创建隔离测试目录"),
+        }
+        cx.notify();
+    }
+
+    #[cfg(not(feature = "sandbox"))]
     fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -369,7 +385,9 @@ impl Render for CreateForm {
         } else {
             "同步盘位置（本机 NTFS 空文件夹）"
         };
-        let hint = if upload {
+        let hint = if cfg!(feature = "sandbox") {
+            "仅使用临时目录和内存模拟存储。上传测试目录自带示例文件，下载测试目录为空。退出后数据将清空。"
+        } else if upload {
             "云端一级文件夹必须为空。原路径保存当前文件，.arcsync 只存元数据。修改和删除双向同步，请只通过 Arc 写入。"
         } else {
             "云端文件按需下载。首次接入普通目录会读取文件建立哈希索引。发生冲突时保留两端内容，等待你选择。"
@@ -485,12 +503,16 @@ impl Render for CreateForm {
                                 .aria_label(local_label)
                                 .flex_1()
                                 .min_w_0()
-                                .disabled(busy),
+                                .disabled(busy || cfg!(feature = "sandbox")),
                         )
                         .child(
                             Button::new("choose-folder")
                                 .outline()
-                                .label("浏览…")
+                                .label(if cfg!(feature = "sandbox") {
+                                    "创建测试目录"
+                                } else {
+                                    "浏览…"
+                                })
                                 .disabled(busy)
                                 .on_click(
                                     cx.listener(|form, _, window, cx| form.browse(window, cx)),

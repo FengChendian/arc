@@ -6,6 +6,8 @@ edition = "2024"
 [features]
 # Run the local UI demo with cargo run --features demo.
 demo = []
+# Run the full app with a disposable workspace and in-process S3 storage.
+sandbox = []
 
 [dependencies]
 glob = "0.3"

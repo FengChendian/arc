@@ -117,6 +117,10 @@ impl StorageForm {
             .each_ref()
             .map(|field| field.read(cx).value().trim().to_owned());
         let mut storage = Storage::parse([name, endpoint, bucket, region])?;
+        #[cfg(feature = "sandbox")]
+        if storage.endpoint != crate::sandbox::ENDPOINT {
+            return Err("隔离测试仅支持内置模拟服务地址");
+        }
         if id.is_empty() || secret.is_empty() {
             return Err("请填写 Access Key ID 和 Access Key Secret");
         }
@@ -235,7 +239,11 @@ impl Render for StorageForm {
                         .id(format!("storage-{i}"))
                         .aria_label(label)
                         .when(i == 5, |input| input.mask_toggle())
-                        .disabled(self.demo || busy),
+                        .disabled(
+                            self.demo
+                                || busy
+                                || (cfg!(feature = "sandbox") && matches!(i, 1 | 4 | 5)),
+                        ),
                 )
         };
         v_flex()
@@ -244,7 +252,11 @@ impl Render for StorageForm {
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!("S3 兼容存储 · {description}")),
+                    .child(if cfg!(feature = "sandbox") {
+                        format!("进程内模拟存储 · {description}")
+                    } else {
+                        format!("S3 兼容存储 · {description}")
+                    }),
             )
             .when(self.demo, |view| {
                 let states = [
@@ -357,7 +369,12 @@ impl MainApp {
     ) {
         let profile = index
             .map(|i| self.workspace.storage[i].clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|| {
+                #[cfg(feature = "sandbox")]
+                return crate::sandbox::profile();
+                #[cfg(not(feature = "sandbox"))]
+                Storage::default()
+            });
         let demo = profile.demo;
         let owner = cx.weak_entity();
         let form = cx.new(|cx| StorageForm::new(owner, index, profile, window, cx));

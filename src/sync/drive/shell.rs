@@ -126,6 +126,7 @@ pub(super) fn unregister(path: &Path, id: Uuid) -> Result<bool> {
     Ok(true)
 }
 
+#[cfg(not(feature = "sandbox"))]
 #[test]
 #[ignore = "registers a temporary Windows Explorer sync root"]
 fn explorer_registration_round_trip() {

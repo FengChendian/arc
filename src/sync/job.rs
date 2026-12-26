@@ -159,7 +159,10 @@ impl SyncJob {
         self.binding.sync_scope(
             &self.storage,
             matches!(self.check, Check::Local),
+            #[cfg(not(feature = "sandbox"))]
             |path| trash::delete(path).map_err(|_| RECYCLE),
+            #[cfg(feature = "sandbox")]
+            |path| crate::sandbox::recycle(path).map_err(|_| RECYCLE),
             report,
         );
         self.binding

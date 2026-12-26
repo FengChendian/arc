@@ -1,5 +1,5 @@
 use super::*;
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "sandbox")))]
 use crate::cloud::credentials;
 use std::fs;
 
@@ -85,7 +85,7 @@ fn unreadable_workspace_is_preserved() {
     assert_eq!(fs::read_to_string(path).unwrap(), "invalid");
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "sandbox")))]
 #[test]
 #[ignore = "uses a temporary Windows Credential Manager entry"]
 fn local_profiles_round_trip_without_demo_data() {

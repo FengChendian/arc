@@ -131,7 +131,7 @@ impl Session {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "sandbox")))]
     pub async fn objects(
         &self,
         prefix: &str,

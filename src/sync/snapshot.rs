@@ -1,4 +1,5 @@
 use super::{Binding, LOCAL, Result, SyncError, UNSAFE, deletion::DeletePlan, local::is_link};
+#[cfg(any(test, not(feature = "sandbox")))]
 use crate::workspace::Workspace;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -42,6 +43,7 @@ struct Snapshot<T> {
     drive: Uuid,
 }
 
+#[cfg(any(test, not(feature = "sandbox")))]
 impl Workspace {
     pub fn restore_bindings(&mut self) {
         for entry in &mut self.entries {
@@ -62,6 +64,10 @@ impl Workspace {
 
 impl Binding {
     pub(super) fn metadata_dir(&self, create: bool) -> Result<PathBuf> {
+        #[cfg(feature = "sandbox")]
+        if crate::sandbox::check_root(&self.local)? != self.drive_id {
+            return Err(UNSAFE);
+        }
         if self.local.canonicalize().map_err(|_| LOCAL)? != self.local {
             return Err(UNSAFE);
         }
@@ -80,6 +86,10 @@ impl Binding {
     }
 
     pub(super) fn lock_directory(&self, create: bool) -> Result<fs::File> {
+        #[cfg(feature = "sandbox")]
+        if crate::sandbox::check_tree(&self.local)? != self.drive_id {
+            return Err(UNSAFE);
+        }
         let cache = self.metadata_dir(create)?;
         let path = cache.join("sync.lock");
         match fs::symlink_metadata(&path) {

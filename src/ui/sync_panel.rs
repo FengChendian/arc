@@ -406,7 +406,9 @@ impl MainApp {
             let Some(export) = self.workspace.conflict_export(index, &key) else {
                 return;
             };
+            #[cfg(not(feature = "sandbox"))]
             let dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
+            #[cfg(not(feature = "sandbox"))]
             let dialog = cx.prompt_for_new_path(
                 &dir,
                 std::path::Path::new(&key)
@@ -414,20 +416,24 @@ impl MainApp {
                     .and_then(|n| n.to_str()),
             );
             cx.spawn_in(window, async move |app, cx| {
+                #[cfg(not(feature = "sandbox"))]
                 let Ok(Ok(Some(path))) = dialog.await else {
                     return;
                 };
+                #[cfg(feature = "sandbox")]
+                let path = crate::sandbox::export_path();
+                #[cfg(feature = "sandbox")]
+                let saved = format!("云端文件已另存到 {}", path.display());
+                #[cfg(not(feature = "sandbox"))]
+                let saved = String::from("云端文件已另存，未改变冲突状态");
                 let result = cx
                     .background_executor()
                     .spawn(async move { export.save(&path) })
                     .await;
                 _ = app.update_in(cx, |_, window, cx| {
-                    let message =
-                        result.err().map_or("云端文件已另存，未改变冲突状态", |e| {
-                            e.message()
-                        });
+                    let message = result.err().map_or(saved, |e| e.message().to_owned());
                     window.open_alert_dialog(cx, move |dialog, _, _| {
-                        dialog.centered().title(message)
+                        dialog.centered().title(message.clone())
                     });
                 });
             })
