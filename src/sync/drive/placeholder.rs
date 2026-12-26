@@ -71,7 +71,7 @@ pub(super) fn create(path: &Path, key: &str, tag: &str, size: u64) -> Result<()>
 pub(super) fn attributes(path: &Path) -> Result<File> {
     File::options()
         .access_mode(FILE_READ_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
         .map_err(|_| DRIVE_BUSY)
 }
@@ -215,4 +215,77 @@ pub(super) fn mark_uploaded(file: &File, key: &str, tag: &str) -> Result<()> {
         }
     };
     check(hr, DRIVE_BUSY)
+}
+
+// Windows can hide the cloud reparse tag on fully populated directories.
+// Query CFAPI itself before converting, marking or reverting one.
+fn directory_handle(path: &Path) -> Result<File> {
+    let dir = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | FILE_WRITE_DATA)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|_| DRIVE_BUSY)?;
+    if !dir.metadata().map_err(|_| LOCAL)?.is_dir() {
+        return Err(UNSAFE);
+    }
+    state(&dir)?; // reject junctions and unrelated reparse points
+    Ok(dir)
+}
+
+pub(super) fn directory_status(dir: &File) -> Result<Option<bool>> {
+    use windows_sys::Win32::Foundation::ERROR_NOT_A_CLOUD_FILE;
+    let mut buf = [0u64; 520];
+    let hr = unsafe {
+        CfGetPlaceholderInfo(
+            dir.as_raw_handle(),
+            CF_PLACEHOLDER_INFO_BASIC,
+            buf.as_mut_ptr().cast(),
+            size_of_val(&buf) as u32,
+            null_mut(),
+        )
+    };
+    if hr == windows::core::HRESULT::from_win32(ERROR_NOT_A_CLOUD_FILE).0 {
+        return Ok(None);
+    }
+    check(hr, DRIVE_BUSY)?;
+    let info = unsafe { &*buf.as_ptr().cast::<CF_PLACEHOLDER_BASIC_INFO>() };
+    Ok(Some(info.InSyncState == CF_IN_SYNC_STATE_IN_SYNC))
+}
+
+pub(super) fn mark_directory(path: &Path) -> Result<()> {
+    let dir = directory_handle(path)?;
+    let handle = dir.as_raw_handle();
+    let hr = match directory_status(&dir)? {
+        Some(true) => return Ok(()),
+        Some(false) => unsafe {
+            CfSetInSyncState(
+                handle,
+                CF_IN_SYNC_STATE_IN_SYNC,
+                CF_SET_IN_SYNC_FLAG_NONE,
+                null_mut(),
+            )
+        },
+        None => unsafe {
+            CfConvertToPlaceholder(
+                handle,
+                null(),
+                0,
+                CF_CONVERT_FLAG_MARK_IN_SYNC,
+                null_mut(),
+                null_mut(),
+            )
+        },
+    };
+    check(hr, DRIVE_BUSY)
+}
+
+pub(super) fn revert_directory(path: &Path) -> Result<()> {
+    if directory_status(&attributes(path)?)?.is_some() {
+        let dir = directory_handle(path)?;
+        check(
+            unsafe { CfRevertPlaceholder(dir.as_raw_handle(), CF_REVERT_FLAG_NONE, null_mut()) },
+            DRIVE_BUSY,
+        )?;
+    }
+    Ok(())
 }

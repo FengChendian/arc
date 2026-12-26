@@ -1,4 +1,4 @@
-//! Two-way folder sync and Windows on-demand drives.
+//! Windows on-demand drives.
 mod binding;
 #[cfg(windows)]
 mod drive;
@@ -25,8 +25,8 @@ use crate::{
 };
 use futures_lite::StreamExt;
 #[cfg(test)]
-use local::local_files;
-use local::{hash, modified, valid_component};
+use local::{hash, local_files};
+use local::{modified, valid_component};
 use model::Version;
 use opendal::{ErrorKind, Operator};
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,5 @@ use uuid::Uuid;
 pub use binding::Binding;
 pub use error::SyncError;
 use error::*;
-pub use reconcile::ConflictInfo;
 pub use remote::directories;
 use remote::{Session, run};

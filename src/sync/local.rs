@@ -94,14 +94,7 @@ impl Rules {
 
 #[cfg(test)]
 pub fn local_files(base: &Path) -> Result<BTreeSet<String>> {
-    scan(base, |_| Ok(false))
-}
-#[cfg(any(test, windows))]
-pub(super) fn scan(
-    base: &Path,
-    allow_file: impl Fn(&Path) -> Result<bool>,
-) -> Result<BTreeSet<String>> {
-    walk(base, allow_file, &Rules(Vec::new()), &Default::default()).map(|t| t.files)
+    walk(base, |_| Ok(false), &Rules(Vec::new()), &Default::default()).map(|t| t.files)
 }
 
 #[derive(Default)]
@@ -112,7 +105,7 @@ pub(super) struct Tree {
 }
 pub(super) fn walk(
     base: &Path,
-    allow_file: impl Fn(&Path) -> Result<bool>,
+    allow_placeholder: impl Fn(&Path) -> Result<bool>,
     rules: &Rules,
     control: &super::job::Control,
 ) -> Result<Tree> {
@@ -130,13 +123,11 @@ pub(super) fn walk(
                 continue;
             }
             let meta = fs::symlink_metadata(item.path()).map_err(|_| LOCAL)?;
-            if !valid_component(&name)
-                || (is_link(&meta) && !(meta.is_file() && allow_file(&item.path())?))
-            {
+            if !valid_component(&name) || (is_link(&meta) && !allow_placeholder(&item.path())?) {
                 return Err(UNSAFE);
             }
             if dir.is_empty() && super::snapshot::reserved(&name) {
-                if !meta.is_dir() {
+                if !meta.is_dir() || is_link(&meta) {
                     return Err(UNSAFE);
                 }
                 continue;
@@ -157,6 +148,7 @@ pub(super) fn walk(
     Ok(tree)
 }
 
+#[cfg(test)]
 pub fn hash(path: &Path) -> Result<String> {
     super::job::Control::default().digest(path)
 }

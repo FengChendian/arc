@@ -1,7 +1,5 @@
 use super::{
-    Binding, LOCAL, Origin, Result, SyncError, UNSAFE, Version,
-    local::is_link,
-    reconcile::{Decision, DeletePlan},
+    Binding, LOCAL, Result, SyncError, UNSAFE, Version, local::is_link, reconcile::DeletePlan,
 };
 use crate::workspace::Workspace;
 use serde::{Deserialize, Serialize};
@@ -26,29 +24,25 @@ pub(super) fn reserved(key: &str) -> bool {
 struct Snapshot<T> {
     storage_id: Uuid,
     prefix: String,
-    initial: Option<Origin>,
+    #[serde(default)]
+    initializing: bool,
     versions: T,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     delete_review: DeletePlan,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conflict_copy: Option<String>,
 }
 
 impl Workspace {
     pub fn restore_bindings(&mut self) {
-        let mut migrated = false;
         for entry in &mut self.entries {
             if let Some(binding) = &mut entry.binding {
-                let legacy = binding.legacy.is_some();
                 binding.error = binding.load_snapshot().err().map(|e| e.to_string());
-                migrated |= legacy && binding.error.is_none();
-                if binding.error.is_none() && !binding.delete_review.is_empty() {
-                    binding.decision = Some(Decision::Deletes(binding.delete_review.clone()));
-                    binding.error = Some(SyncError::ConfirmDeletes.to_string());
+                if binding.error.is_none() {
+                    binding.error = binding.review_message();
                 }
                 entry.files = binding.files();
             }
-        }
-        if migrated && self.save().is_err() {
-            self.load_failed = true;
         }
     }
 }
@@ -103,7 +97,7 @@ impl Binding {
 
     // The caller keeps the guard through transfer and publication of the new snapshot.
     pub(super) fn load_snapshot(&mut self) -> Result<fs::File> {
-        let create = self.initial.is_some() || self.legacy.is_some();
+        let create = self.initializing;
         let guard = self.lock_directory(create)?;
         let path = self.snapshot_path(create)?;
         match fs::File::open(&path) {
@@ -113,21 +107,18 @@ impl Binding {
                 if saved.storage_id != self.storage_id || saved.prefix != self.prefix {
                     return Err("项目同步记录与当前云端绑定不匹配".into());
                 }
-                self.initial = saved.initial;
+                self.initializing = saved.initializing;
                 self.versions = saved.versions;
                 self.delete_review = saved.delete_review;
+                self.conflict_copy = saved.conflict_copy;
             }
             Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
-                if let Some(legacy) = &self.legacy {
-                    self.versions = legacy.clone();
-                }
                 self.versions.retain(|key, _| !reserved(key));
                 self.write_snapshot(&path, true)?;
             }
             Err(_) => return Err(READ.into()),
         }
         self.versions.retain(|key, _| !reserved(key));
-        self.legacy = None;
         Ok(guard)
     }
 
@@ -139,9 +130,10 @@ impl Binding {
         let saved = Snapshot {
             storage_id: self.storage_id,
             prefix: self.prefix.clone(),
-            initial: self.initial,
+            initializing: self.initializing,
             versions: &self.versions,
             delete_review: self.delete_review.clone(),
+            conflict_copy: self.conflict_copy.clone(),
         };
         let mut temp =
             tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(|_| WRITE)?;

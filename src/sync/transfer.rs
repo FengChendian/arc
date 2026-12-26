@@ -34,13 +34,6 @@ fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct Download {
-    etag: String,
-    size: u64,
-    parts: Vec<String>,
-}
-
 impl Transfer<'_> {
     fn cache_key(&self, key: &str) -> String {
         fingerprint(format!("{}:{}", self.op.storage.id().unwrap_or_default(), key).as_bytes())
@@ -52,7 +45,7 @@ impl Transfer<'_> {
         key: &str,
         path: &Path,
         etag: Option<&str>,
-        expected: Option<&str>,
+        previous: Option<&Version>,
     ) -> Result<Version> {
         let mut temp = tempfile::NamedTempFile::new().map_err(|_| LOCAL)?;
         let mut options = fs::File::options();
@@ -77,14 +70,24 @@ impl Transfer<'_> {
         }
         drop(file);
         let digest = hex::encode(digest.finalize());
-        if expected.is_some_and(|v| v != digest) || self.control.digest(path)? != digest {
+        if self.control.digest(path)? != digest {
             return Err(DRIVE_BUSY);
+        }
+        if let Some(old) = previous
+            && etag == Some(old.etag.as_str())
+            && old.digest == digest
+            && meta.len() == old.size
+        {
+            return Ok(Version {
+                modified: modified(&meta),
+                ..old.clone()
+            });
         }
         self.send_snapshot(key, temp.path(), etag, digest, modified(&meta))
             .await
     }
 
-    pub async fn send_snapshot(
+    async fn send_snapshot(
         &self,
         key: &str,
         path: &Path,
@@ -95,10 +98,6 @@ impl Transfer<'_> {
         let mut file = fs::File::open(path).map_err(|_| LOCAL)?;
         let size = file.metadata().map_err(|_| LOCAL)?.len();
         self.control.check()?;
-        if self.op.oss.is_some() && etag.is_some() {
-            // A HEAD followed by an unconditional PUT could overwrite a concurrent edit.
-            return Err("OSS 不支持按文件版本安全覆盖，请将修改另存为新文件再同步".into());
-        }
         let tag = if size > CHUNK as u64 {
             self.multipart(key, &mut file, size, &digest, etag).await?
         } else {
@@ -106,7 +105,7 @@ impl Transfer<'_> {
             let mut bytes = Vec::with_capacity(size as usize);
             file.read_to_end(&mut bytes).map_err(|_| LOCAL)?;
             let tag = if let Some(oss) = &self.op.oss {
-                oss.create(self.op, key, bytes).await?
+                oss.put(self.op, key, etag, bytes).await?
             } else {
                 let put = self.op.write_with(key, bytes);
                 let meta = match etag {
@@ -130,46 +129,7 @@ impl Transfer<'_> {
         })
     }
 
-    pub async fn download(
-        &self,
-        key: &str,
-        path: &Path,
-        old: Option<String>,
-        etag: &str,
-        size: u64,
-    ) -> Result<Version> {
-        let dir = path.parent().ok_or(UNSAFE)?;
-        fs::create_dir_all(dir).map_err(|_| LOCAL)?;
-        self.control.check()?;
-        let (temp, digest) = if size > CHUNK as u64 {
-            self.resume_download(key, etag, size).await?
-        } else {
-            let mut temp = tempfile::NamedTempFile::new_in(self.cache).map_err(|_| LOCAL)?;
-            let digest = self.read_object(key, etag, size, &mut temp).await?;
-            (temp.into_temp_path(), digest)
-        };
-        self.control.check()?;
-        let modified = fs::metadata(&temp).ok().and_then(|m| modified(&m));
-        if let Some(old) = old {
-            local::commit::verified(self.cache, path, self.control, &old)?.publish(temp)?;
-        } else {
-            temp.persist_noclobber(path).map_err(|_| LOCAL)?;
-        }
-        Ok(Version {
-            digest,
-            etag: etag.into(),
-            size,
-            modified,
-        })
-    }
-
-    pub async fn read_object(
-        &self,
-        key: &str,
-        etag: &str,
-        size: u64,
-        mut output: impl Write,
-    ) -> Result<String> {
+    pub async fn remote_digest(&self, key: &str, etag: &str, size: u64) -> Result<String> {
         let mut digest = Sha256::new();
         let mut received = 0;
         self.control.start(size, 0);
@@ -183,7 +143,6 @@ impl Transfer<'_> {
         while let Some(chunk) = stream.next().await {
             self.control.check()?;
             let data = chunk.map_err(remote)?.to_bytes();
-            output.write_all(&data).map_err(|_| LOCAL)?;
             digest.update(&data);
             received += data.len() as u64;
             self.control.advance(data.len() as u64);
@@ -192,89 +151,5 @@ impl Transfer<'_> {
             return Err(SyncError::Network);
         }
         Ok(hex::encode(digest.finalize()))
-    }
-
-    async fn resume_download(
-        &self,
-        key: &str,
-        etag: &str,
-        size: u64,
-    ) -> Result<(tempfile::TempPath, String)> {
-        let id = self.cache_key(key);
-        let record = self.cache.join(format!("download-{id}.json"));
-        let data = self.cache.join(format!("download-{id}.part"));
-        let mut state = load::<Download>(&record)?
-            .filter(|s| s.etag == etag && s.size == size)
-            .unwrap_or_else(|| Download {
-                etag: etag.into(),
-                size,
-                parts: Vec::new(),
-            });
-        let mut previous = match fs::symlink_metadata(&data) {
-            Ok(m) if !m.is_file() || local::is_link(&m) => return Err(UNSAFE),
-            Ok(_) => Some(fs::File::open(&data).map_err(|_| LOCAL)?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(_) => return Err(LOCAL),
-        };
-        let mut temp = tempfile::NamedTempFile::new_in(self.cache).map_err(|_| LOCAL)?;
-        let mut digest = Sha256::new();
-        let mut offset = 0;
-        let mut buf = vec![0; CHUNK];
-        let result = async {
-            for part in &state.parts {
-                self.control.check()?;
-                let n = (size - offset).min(CHUNK as u64) as usize;
-                if n == 0
-                    || previous
-                        .as_mut()
-                        .is_none_or(|file| file.read_exact(&mut buf[..n]).is_err())
-                    || fingerprint(&buf[..n]) != *part
-                {
-                    break;
-                }
-                temp.write_all(&buf[..n]).map_err(|_| LOCAL)?;
-                digest.update(&buf[..n]);
-                offset += n as u64;
-            }
-            state.parts.truncate(offset.div_ceil(CHUNK as u64) as usize);
-            drop(previous);
-            let mut file = temp.persist(&data).map_err(|_| LOCAL)?;
-            self.control.start(size, offset);
-            while offset < size {
-                self.control.check()?;
-                let end = (offset + CHUNK as u64).min(size);
-                let bytes = self
-                    .op
-                    .read_with(key)
-                    .if_match(etag)
-                    .range(offset..end)
-                    .await
-                    .map_err(remote)?
-                    .to_bytes();
-                if bytes.len() as u64 != end - offset {
-                    return Err(SyncError::Network);
-                }
-                file.write_all(&bytes)
-                    .and_then(|_| file.sync_data())
-                    .map_err(|_| LOCAL)?;
-                state.parts.push(fingerprint(&bytes));
-                checkpoint(&record, &state)?;
-                digest.update(&bytes);
-                self.control.advance(end - offset);
-                offset = end;
-            }
-            self.control.check()
-        }
-        .await;
-        if result == Err(SyncError::Cancelled) {
-            let _ = fs::remove_file(&data);
-            let _ = fs::remove_file(&record);
-        }
-        result?;
-        let _ = fs::remove_file(record);
-        Ok((
-            tempfile::TempPath::try_from_path(data).map_err(|_| LOCAL)?,
-            hex::encode(digest.finalize()),
-        ))
     }
 }

@@ -7,23 +7,21 @@ fn same_endpoint(a: &str, b: &str) -> bool {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Binding {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) drive_id: Option<Uuid>,
+    pub(super) drive_id: Uuid,
     #[cfg(windows)]
     #[serde(skip)]
     pub(super) connection: Option<std::sync::Arc<drive::Connection>>,
     pub storage_id: Uuid,
     pub prefix: String,
     pub local: PathBuf,
-    pub initial: Option<Origin>,
+    #[serde(default)]
+    pub(super) initializing: bool,
     #[serde(flatten)]
     pub schedule: SyncSchedule,
     #[serde(skip)]
     pub settings_error: Option<&'static str>,
     #[serde(skip)]
     pub(super) versions: BTreeMap<String, Version>,
-    #[serde(default, rename = "versions", skip_serializing_if = "Option::is_none")]
-    pub(super) legacy: Option<BTreeMap<String, Version>>,
     #[serde(skip)]
     pub progress: Option<SyncProgress>,
     #[serde(skip)]
@@ -43,11 +41,11 @@ pub struct Binding {
     #[serde(skip)]
     pub(super) pending: BTreeMap<String, (u64, Status)>,
     #[serde(skip)]
-    pub(super) decision: Option<reconcile::Decision>,
-    #[serde(skip)]
-    pub(super) approved: Option<reconcile::Decision>,
+    pub(super) approved: Option<reconcile::DeletePlan>,
     #[serde(skip)]
     pub(super) delete_review: reconcile::DeletePlan,
+    #[serde(skip)]
+    pub(super) conflict_copy: Option<String>,
     #[serde(skip)]
     pub(super) detach_lock: Option<std::sync::Arc<fs::File>>,
     #[serde(skip)]
@@ -94,22 +92,20 @@ impl Binding {
     #[cfg(test)]
     pub fn prepare(
         storage: &Storage,
-        origin: Origin,
         directory: &str,
         local: &Path,
         reserved: &[PathBuf],
     ) -> Result<Self> {
-        Self::prepare_filtered(storage, origin, directory, local, reserved, String::new())
+        Self::prepare_filtered(storage, directory, local, reserved, String::new())
     }
     pub fn prepare_filtered(
         storage: &Storage,
-        origin: Origin,
         directory: &str,
         local: &Path,
         reserved: &[PathBuf],
         excludes: String,
     ) -> Result<Self> {
-        let rules = local::Rules::parse(&excludes)?;
+        local::Rules::parse(&excludes)?;
         if !valid_component(directory) {
             return Err("请选择或输入有效的一级云端目录名".into());
         }
@@ -131,21 +127,19 @@ impl Binding {
         {
             return Err("本地目录与已有同步目录或工作区配置重叠".into());
         }
-        match origin {
-            Origin::Cloud => {
-                for item in fs::read_dir(&local).map_err(|_| LOCAL)? {
-                    let item = item.map_err(|_| LOCAL)?;
-                    let meta = fs::symlink_metadata(item.path()).map_err(|_| LOCAL)?;
-                    if !snapshot::reserved(&item.file_name().to_string_lossy())
-                        || !meta.is_dir()
-                        || local::is_link(&meta)
-                    {
-                        return Err("从云端拉取需要选择空的本地目录".into());
-                    }
-                }
-            }
-            Origin::Local => {
-                local::walk(&local, |_| Ok(false), &rules, &Default::default())?;
+        if !cfg!(windows) {
+            return Err("同步盘需要 Windows".into());
+        }
+        #[cfg(windows)]
+        drive::validate_root(&local)?;
+        for item in fs::read_dir(&local).map_err(|_| LOCAL)? {
+            let item = item.map_err(|_| LOCAL)?;
+            let meta = fs::symlink_metadata(item.path()).map_err(|_| LOCAL)?;
+            if !snapshot::reserved(&item.file_name().to_string_lossy())
+                || !meta.is_dir()
+                || local::is_link(&meta)
+            {
+                return Err("同步盘需要本机 NTFS 空文件夹".into());
             }
         }
         let storage_id = storage.id().ok_or("请先保存云端存储凭据")?;
@@ -158,25 +152,22 @@ impl Binding {
                 .await
                 .map_err(remote)?;
             let exists = listing.next().await.transpose().map_err(remote)?.is_some();
-            match (origin, exists) {
-                (Origin::Cloud, false) => Err("云端目录不存在，请刷新后重新选择".into()),
-                (Origin::Local, true) => Err("云端目录已存在，请换一个目录名".into()),
-                (Origin::Local, false) => op.create_marker(&prefix).await.map(|_| ()),
-                (Origin::Cloud, true) => Ok(()),
+            if !exists {
+                return Err("云端目录不存在，请刷新后重新选择".into());
             }
+            Ok(())
         })?;
         Ok(Self {
-            drive_id: None,
+            drive_id: Uuid::new_v4(),
             #[cfg(windows)]
             connection: None,
             storage_id,
             prefix,
             local,
-            initial: Some(origin),
+            initializing: true,
             schedule: SyncSchedule::NEW,
             settings_error: None,
             versions: BTreeMap::new(),
-            legacy: None,
             progress: None,
             last_attempt: None,
             retryable: false,
@@ -185,33 +176,23 @@ impl Binding {
             paused: false,
             control: Default::default(),
             pending: Default::default(),
-            decision: None,
             approved: None,
             delete_review: Vec::new(),
+            conflict_copy: None,
             detach_lock: None,
             detach: false,
             error: None,
         })
     }
 
+    #[cfg(not(windows))]
+    pub fn shell_unavailable(&self) -> bool {
+        true
+    }
+
     pub fn with_schedule(mut self, schedule: SyncSchedule) -> Self {
         self.schedule = schedule;
         self
-    }
-
-    pub fn into_drive(mut self) -> Result<Self> {
-        if !cfg!(windows) || self.initial != Some(Origin::Cloud) {
-            return Err("同步盘需要 Windows 和已有云端目录".into());
-        }
-        #[cfg(windows)]
-        drive::validate_root(&self.local)?;
-        self.drive_id = Some(Uuid::new_v4());
-        self.schedule = SyncSchedule::NEW;
-        Ok(self)
-    }
-
-    pub fn is_drive(&self) -> bool {
-        self.drive_id.is_some()
     }
 
     pub(super) fn files(&self) -> Vec<SyncFile> {
@@ -233,10 +214,8 @@ impl Binding {
             Status::Paused
         } else if self.error.is_some() {
             Status::Failed
-        } else if self.initial.is_some() && (self.schedule.enabled || self.is_drive()) {
+        } else if self.initializing {
             Status::Pending
-        } else if self.initial.is_some() {
-            Status::Paused
         } else {
             Status::Done
         }
@@ -259,11 +238,11 @@ impl Binding {
         _report: impl FnMut(usize, usize, &str),
     ) -> Result<()> {
         #[cfg(windows)]
-        if let Some(id) = self.drive_id {
+        {
             if self.local.canonicalize().map_err(|_| LOCAL)? != self.local {
                 return Err(UNSAFE);
             }
-            self.release_drive(_storage, id, _report)?;
+            self.release_drive(_storage, self.drive_id, _report)?;
         }
         Ok(())
     }
@@ -280,7 +259,7 @@ impl Workspace {
             return Err(DRIVE_BUSY);
         }
         let old = std::mem::replace(&mut b.excludes, text);
-        b.decision = None;
+        b.approved = None;
         if self.save().is_err() {
             self.entries[index].binding.as_mut().unwrap().excludes = old;
             return Err("无法保存排除规则".into());

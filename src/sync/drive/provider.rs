@@ -1,5 +1,6 @@
 //! Keep the CFAPI connection alive between scans. Never hold a sync job lock
 //! while Windows is waiting on a FETCH_DATA request.
+use super::watch::Watch;
 use super::*;
 use crate::cloud::Storage;
 use std::{
@@ -7,13 +8,10 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, LazyLock, Mutex, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
-use windows_sys::Win32::{
-    Foundation::{INVALID_HANDLE_VALUE, STATUS_CLOUD_FILE_UNSUCCESSFUL, WAIT_TIMEOUT},
-    System::Threading::WaitForSingleObject,
-};
+use windows_sys::Win32::Foundation::STATUS_CLOUD_FILE_UNSUCCESSFUL;
 
 struct Source {
     storage: RwLock<Storage>,
@@ -29,15 +27,25 @@ pub(crate) struct Connection {
     key: CF_CONNECTION_KEY,
     cookie: usize,
     source: Arc<Source>,
-    watch: Option<usize>,
+    watch: Mutex<Watch>,
+    shell_registered: bool,
+    directory_warning: AtomicBool,
 }
 
 impl Connection {
-    // Poll a native change signal without walking the tree or listing S3 on
-    // every timer tick. Re-arm *before* a scan so concurrent saves are kept.
     pub(in crate::sync) fn modified(&self) -> bool {
-        self.watch
-            .is_none_or(|h| unsafe { WaitForSingleObject(h as HANDLE, 0) != WAIT_TIMEOUT })
+        self.watch.lock().unwrap().modified()
+    }
+
+    pub(in crate::sync) fn changes(&self, root: &Path) -> Result<Option<BTreeMap<String, bool>>> {
+        let mut watcher = self.watch.lock().unwrap();
+        match watcher.take() {
+            Ok(batch) => Ok(batch),
+            Err(_) => {
+                *watcher = Watch::start(root).map_err(|_| DRIVE_BUSY)?;
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -45,85 +53,127 @@ impl Drop for Connection {
     fn drop(&mut self) {
         SOURCES.lock().unwrap().remove(&self.cookie);
         unsafe {
-            if let Some(watch) = self.watch {
-                FindCloseChangeNotification(watch as HANDLE);
-            }
             CfDisconnectSyncRoot(self.key);
         }
     }
 }
 
+pub(super) fn ensure_filter(path: &Path, id: Uuid) -> Result<()> {
+    let root = wide(path);
+    let identity = id.as_bytes();
+    // Never use REGISTER_FLAG_UPDATE: an unrelated provider may own this path.
+    let mut buf = [0u64; 1024];
+    let hr = unsafe {
+        CfGetSyncRootInfoByPath(
+            root.as_ptr(),
+            CF_SYNC_ROOT_INFO_STANDARD,
+            buf.as_mut_ptr().cast(),
+            size_of_val(&buf) as u32,
+            null_mut(),
+        )
+    };
+    if hr >= 0 {
+        let info = unsafe { &*buf.as_ptr().cast::<CF_SYNC_ROOT_STANDARD_INFO>() };
+        let start = offset_of!(CF_SYNC_ROOT_STANDARD_INFO, SyncRootIdentity);
+        let bytes =
+            unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), size_of_val(&buf)) };
+        if info.SyncRootIdentityLength != 16 || &bytes[start..start + 16] != identity {
+            return Err("此文件夹已属于其他同步盘，请选择独立的空文件夹".into());
+        }
+    } else {
+        let registration = CF_SYNC_REGISTRATION {
+            StructSize: size_of::<CF_SYNC_REGISTRATION>() as u32,
+            ProviderName: windows_sys::core::w!("Arc"),
+            ProviderVersion: windows_sys::core::w!("0.1.0"),
+            SyncRootIdentity: identity.as_ptr().cast(),
+            SyncRootIdentityLength: 16,
+            ..Default::default()
+        };
+        let policies = CF_SYNC_POLICIES {
+            StructSize: size_of::<CF_SYNC_POLICIES>() as u32,
+            Hydration: CF_HYDRATION_POLICY {
+                Primary: CF_HYDRATION_POLICY_FULL,
+                Modifier: CF_HYDRATION_POLICY_MODIFIER_ALLOW_FULL_RESTART_HYDRATION,
+            },
+            Population: CF_POPULATION_POLICY {
+                Primary: CF_POPULATION_POLICY_ALWAYS_FULL,
+                Modifier: 0,
+            },
+            InSync: CF_INSYNC_POLICY_TRACK_FILE_LAST_WRITE_TIME,
+            ..Default::default()
+        };
+        check(
+            unsafe {
+                CfRegisterSyncRoot(
+                    root.as_ptr(),
+                    &registration,
+                    &policies,
+                    CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT,
+                )
+            },
+            "无法注册同步盘，请检查本机 NTFS 目录、Windows 云文件服务和其他同步盘".into(),
+        )?;
+    }
+
+    Ok(())
+}
+
 impl Binding {
+    pub fn shell_unavailable(&self) -> bool {
+        self.connection
+            .as_ref()
+            .is_some_and(|c| !c.shell_registered || c.directory_warning.load(Ordering::Relaxed))
+    }
+
+    // Publish only ancestors of successfully reconciled entries. Never enumerate
+    // the directory tree for badges or fail a transfer on a shell status error.
+    pub(in crate::sync) fn publish_directories(&self, keys: &BTreeSet<String>, partial: bool) {
+        let Some(connection) = &self.connection else {
+            return;
+        };
+        let mut dirs = BTreeSet::new();
+        for key in keys {
+            if !self.versions.contains_key(key) {
+                continue;
+            }
+            let mut item = key.as_str();
+            while let Some((parent, _)) = item.rsplit_once('/') {
+                if !dirs.insert(parent) {
+                    break;
+                }
+                item = parent;
+            }
+        }
+        let mut failed = false;
+        for dir in dirs.into_iter().rev() {
+            failed |= mark_directory(&self.local.join(dir)).is_err();
+        }
+        if !partial {
+            failed |= mark_directory(&self.local).is_err();
+        }
+        if failed || !partial {
+            connection
+                .directory_warning
+                .store(failed, Ordering::Relaxed);
+        }
+    }
+
     pub(in crate::sync) fn connect_drive(&mut self, storage: &Storage, id: Uuid) -> Result<()> {
         if !self.prefix.strip_suffix('/').is_some_and(valid_component) {
             return Err(UNSAFE);
         }
         if let Some(connection) = &self.connection {
             *connection.source.storage.write().unwrap() = storage.clone();
-            if let Some(watch) = connection.watch
-                && connection.modified()
-            {
-                unsafe {
-                    FindNextChangeNotification(watch as HANDLE);
-                }
-            }
             return Ok(());
         }
+        ensure_filter(&self.local, id)?;
+        // Explorer integration is optional. Keep working on supported NTFS
+        // folders even when Windows cannot expose their status in Explorer.
+        let shell_registered =
+            shell::visible(&self.local) && shell::register(&self.local, id).is_ok();
         let root = wide(&self.local);
-        let identity = id.as_bytes();
-        // Never use REGISTER_FLAG_UPDATE: an unrelated provider may own this path.
-        let mut buf = [0u64; 1024];
-        let hr = unsafe {
-            CfGetSyncRootInfoByPath(
-                root.as_ptr(),
-                CF_SYNC_ROOT_INFO_STANDARD,
-                buf.as_mut_ptr().cast(),
-                size_of_val(&buf) as u32,
-                null_mut(),
-            )
-        };
-        if hr >= 0 {
-            let info = unsafe { &*buf.as_ptr().cast::<CF_SYNC_ROOT_STANDARD_INFO>() };
-            let start = offset_of!(CF_SYNC_ROOT_STANDARD_INFO, SyncRootIdentity);
-            let bytes =
-                unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), size_of_val(&buf)) };
-            if info.SyncRootIdentityLength != 16 || &bytes[start..start + 16] != identity {
-                return Err("此文件夹已属于其他同步盘，请选择独立的空文件夹".into());
-            }
-        } else {
-            let registration = CF_SYNC_REGISTRATION {
-                StructSize: size_of::<CF_SYNC_REGISTRATION>() as u32,
-                ProviderName: windows_sys::core::w!("Arc"),
-                ProviderVersion: windows_sys::core::w!("0.1.0"),
-                SyncRootIdentity: identity.as_ptr().cast(),
-                SyncRootIdentityLength: 16,
-                ..Default::default()
-            };
-            let policies = CF_SYNC_POLICIES {
-                StructSize: size_of::<CF_SYNC_POLICIES>() as u32,
-                Hydration: CF_HYDRATION_POLICY {
-                    Primary: CF_HYDRATION_POLICY_FULL,
-                    Modifier: CF_HYDRATION_POLICY_MODIFIER_ALLOW_FULL_RESTART_HYDRATION,
-                },
-                Population: CF_POPULATION_POLICY {
-                    Primary: CF_POPULATION_POLICY_ALWAYS_FULL,
-                    Modifier: 0,
-                },
-                InSync: CF_INSYNC_POLICY_TRACK_FILE_LAST_WRITE_TIME,
-                ..Default::default()
-            };
-            check(
-                unsafe {
-                    CfRegisterSyncRoot(
-                        root.as_ptr(),
-                        &registration,
-                        &policies,
-                        CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT,
-                    )
-                },
-                "无法注册同步盘，请检查本机 NTFS 目录、Windows 云文件服务和其他同步盘".into(),
-            )?;
-        }
+        let watch =
+            Watch::start(&self.local).map_err(|_| "无法监听同步盘文件变化，请检查文件夹权限")?;
         let source = Arc::new(Source {
             storage: RwLock::new(storage.clone()),
             prefix: self.prefix.clone(),
@@ -157,18 +207,10 @@ impl Binding {
                 "无法连接同步盘，请检查是否已在其他 Arc 进程中打开".into(),
             );
         }
-        let watch = unsafe {
-            FindFirstChangeNotificationW(
-                root.as_ptr(),
-                1,
-                FILE_NOTIFY_CHANGE_FILE_NAME
-                    | FILE_NOTIFY_CHANGE_DIR_NAME
-                    | FILE_NOTIFY_CHANGE_LAST_WRITE
-                    | FILE_NOTIFY_CHANGE_SIZE,
-            )
-        };
         self.connection = Some(Arc::new(Connection {
-            watch: (watch != INVALID_HANDLE_VALUE).then_some(watch as usize),
+            watch: Mutex::new(watch),
+            shell_registered,
+            directory_warning: AtomicBool::new(false),
             key,
             cookie,
             source,
@@ -326,7 +368,13 @@ impl Binding {
         // Re-open by ID, never unregister a different provider's root.
         self.connection.take();
         self.connect_drive(storage, id)?;
-        let files = local::scan(&self.local, placeholder)?;
+        let tree = local::walk(
+            &self.local,
+            placeholder,
+            &local::Rules::parse("")?,
+            &self.control,
+        )?;
+        let files = tree.files;
         for (index, key) in files.iter().enumerate() {
             report(index, files.len(), key);
             let path = self.local.join(key);
@@ -375,7 +423,17 @@ impl Binding {
                 DRIVE_BUSY,
             )?;
         }
+        for dir in tree.dirs.into_iter().rev() {
+            revert_directory(&self.local.join(dir.trim_end_matches('/')))?;
+        }
         self.connection.take();
+        // Manager::Unregister also removes the underlying cloud filter.
+        if shell::visible(&self.local)
+            && shell::unregister(&self.local, id)
+                .map_err(|_| "无法注销资源管理器同步目录，请关闭占用的文件后重试")?
+        {
+            return Ok(());
+        }
         check(
             unsafe { CfUnregisterSyncRoot(wide(&self.local).as_ptr()) },
             "无法注销同步盘，请关闭占用的文件后重试".into(),

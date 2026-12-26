@@ -341,7 +341,6 @@ impl MainApp {
                             && s.status == ConnectionStatus::Connecting
                     }) {
                         *saved = result;
-                        app.sync_due(cx);
                         cx.notify();
                     }
                 });

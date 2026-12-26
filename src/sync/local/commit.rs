@@ -113,12 +113,23 @@ pub(in crate::sync) fn stage<'a>(cache: &Path, path: &'a Path, file: File) -> Re
 }
 
 impl Staged<'_> {
-    pub(in crate::sync) fn publish(self, temp: tempfile::TempPath) -> Result<()> {
-        if temp.persist_noclobber(self.original).is_err() {
+    // Leave the recovery directory in place until both names are accounted for.
+    // A crash must not turn an interrupted rename into a cloud deletion.
+    #[cfg(windows)]
+    pub(in crate::sync) fn keep_as(
+        self,
+        target: &Path,
+        replace: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if let Err(error) = platform::claim(&self.file, &self.saved, target) {
             platform::restore(&self.saved, self.original, &self.file)?;
-            return Err(LOCAL);
+            return Err(error);
         }
-        platform::discard(&self.file, &self.saved)
+        if let Err(error) = replace() {
+            platform::restore(target, self.original, &self.file)?;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub(in crate::sync) fn recycle(self, recycle: &impl Fn(&Path) -> Result<()>) -> Result<()> {
@@ -188,18 +199,6 @@ mod platform {
     pub(super) fn restore(_: &Path, original: &Path, file: &File) -> Result<()> {
         rename(file, original).then_some(()).ok_or(RECOVER)
     }
-    pub(super) fn discard(file: &File, _: &Path) -> Result<()> {
-        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
-        let ok = unsafe {
-            SetFileInformationByHandle(
-                file.as_raw_handle(),
-                FileDispositionInfo,
-                (&raw const info).cast(),
-                size_of::<FILE_DISPOSITION_INFO>() as u32,
-            )
-        };
-        (ok != 0).then_some(()).ok_or(RECOVER)
-    }
 }
 
 #[cfg(all(test, windows))]
@@ -239,9 +238,6 @@ mod platform {
     }
     pub(super) fn restore(saved: &Path, original: &Path, _: &File) -> Result<()> {
         fs::hard_link(saved, original).map_err(|_| RECOVER)?;
-        fs::remove_file(saved).map_err(|_| RECOVER)
-    }
-    pub(super) fn discard(_: &File, saved: &Path) -> Result<()> {
         fs::remove_file(saved).map_err(|_| RECOVER)
     }
 }

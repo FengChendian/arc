@@ -27,7 +27,7 @@ struct Completed {
 
 enum UploadSigner<'a> {
     S3(aws::DefaultSigner),
-    Oss(&'a oss::Client),
+    Oss(&'a oss::Client, oss::WriteGuard),
 }
 struct Client<'a> {
     op: &'a Session,
@@ -50,13 +50,9 @@ impl Client<'_> {
             builder = builder.header("content-type", "application/xml");
         }
         let request = match &self.signer {
-            UploadSigner::Oss(oss) => {
-                if let Some(base) = condition {
-                    if base.is_some() {
-                        return Err(CONFLICT);
-                    }
-                    oss.check_versioning(self.op).await?;
-                    builder = builder.header("x-oss-forbid-overwrite", "true");
+            UploadSigner::Oss(oss, guard) => {
+                if condition.is_some() {
+                    builder = guard.condition(builder);
                 }
                 oss.signed(builder, body).await?
             }
@@ -115,9 +111,9 @@ impl Transfer<'_> {
         let (url, signer) = if let Some(oss) = &self.op.oss {
             // Avoid sending a whole file to a bucket that cannot commit it safely.
             // Check again at completion because uploads may span multiple runs.
-            oss.check_versioning(self.op).await?;
+            let guard = oss.prepare(self.op, key, base).await?;
             self.control.check()?;
-            (oss.url(key), UploadSigner::Oss(oss))
+            (oss.url(key), UploadSigner::Oss(oss, guard))
         } else {
             // Reuse OpenDAL's endpoint, bucket style and escaping. Never save a signed URL.
             let url = self
@@ -210,6 +206,12 @@ impl Transfer<'_> {
                 ));
             }
             xml.push_str("</CompleteMultipartUpload>");
+            if let UploadSigner::Oss(oss, initial) = &client.signer {
+                if oss.prepare(self.op, key, base).await? != *initial {
+                    return Err(CONFLICT);
+                }
+                self.control.check()?;
+            }
             let res = client
                 .send("POST", &q, xml.into_bytes(), Some(base))
                 .await?;
@@ -218,7 +220,7 @@ impl Transfer<'_> {
             if completed.tag.is_empty() {
                 return Err(SyncError::Network);
             }
-            Ok(completed.tag)
+            Ok((completed.tag, res.into_parts().0.headers))
         }
         .await;
         if !matches!(result, Err(SyncError::Network | SyncError::Paused)) {
@@ -227,6 +229,11 @@ impl Transfer<'_> {
             }
             let _ = fs::remove_file(path);
         }
-        result
+        let (tag, headers) = result?;
+        // An accepted completion consumes the upload ID, even if verification fails.
+        if let UploadSigner::Oss(oss, guard) = &client.signer {
+            guard.verify(oss, self.op, key, &headers, &tag).await?;
+        }
+        Ok(tag)
     }
 }

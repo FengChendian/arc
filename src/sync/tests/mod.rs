@@ -11,6 +11,8 @@ mod commit;
 mod conflict;
 #[cfg(windows)]
 mod drive;
+#[cfg(windows)]
+use drive::Root;
 mod listing;
 mod oss_upload;
 mod scheduler;

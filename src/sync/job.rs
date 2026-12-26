@@ -2,13 +2,14 @@ use super::{Binding, RECYCLE, Result, Status, SyncError, run};
 use crate::{cloud::Storage, workspace::Workspace};
 use std::sync::{
     Mutex,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 use std::{path::Path, time::Instant};
 use tokio::sync::watch;
 #[derive(Default)]
 pub(super) struct Control {
     stop: AtomicU8,
+    partial: AtomicBool,
     pub rows: Mutex<Option<Vec<super::SyncFile>>>,
     meter: Mutex<Option<Meter>>,
 }
@@ -97,26 +98,23 @@ pub fn progress_channel() -> (
     (report, rx)
 }
 
+enum Check {
+    Full,
+    Local,
+    ConnectOnly(String),
+}
+
 pub struct SyncJob {
     binding: Binding,
     storage: Storage,
-    local_check_only: bool,
+    check: Check,
 }
 
 impl SyncJob {
     pub fn run(mut self, report: impl FnMut(usize, usize, &str)) -> Binding {
         if self.binding.detach {
             let result = (|| {
-                if self.binding.is_drive()
-                    || self
-                        .binding
-                        .local
-                        .join(super::snapshot::DIR)
-                        .try_exists()
-                        .map_err(|_| super::LOCAL)?
-                {
-                    self.binding.detach_lock = Some(self.binding.lock_directory(true)?.into());
-                }
+                self.binding.detach_lock = Some(self.binding.lock_directory(true)?.into());
                 self.binding.disconnect(&self.storage, report)
             })();
             self.binding.progress = None;
@@ -128,14 +126,25 @@ impl SyncJob {
             }
             return self.binding;
         }
-        // A directory notification may come from our own journal or a
-        // hydration. Don't list S3 or reset the timer on a clean local scan.
+        // A restored warning must not authorize uploading the copy on startup.
+        // Still reconnect so the user can open the cloud file for comparison.
         #[cfg(windows)]
-        if self.local_check_only && self.binding.drive_unchanged(&self.storage) {
-            self.binding.progress = None;
+        if let Check::ConnectOnly(message) = self.check {
+            let b = &mut self.binding;
+            b.error = Some(match b.connect_drive(&self.storage, b.drive_id) {
+                Ok(()) => message,
+                Err(e) => format!("{message}（{e}）"),
+            });
+            b.progress = None;
+            b.last_attempt = Some(Instant::now());
             return self.binding;
         }
-        self.binding.sync_with_progress(&self.storage, report);
+        self.binding.sync_scope(
+            &self.storage,
+            matches!(self.check, Check::Local),
+            |path| trash::delete(path).map_err(|_| RECYCLE),
+            report,
+        );
         self.binding
     }
 }
@@ -147,9 +156,15 @@ impl Workspace {
         if !binding.drive_due(now) {
             return None;
         }
-        let local_check_only = binding.local_check_only(now);
+        let check = if let Some(message) = binding.review_message() {
+            Check::ConnectOnly(message)
+        } else if binding.local_check_only(now) {
+            Check::Local
+        } else {
+            Check::Full
+        };
         let mut job = self.begin_sync(index)?;
-        job.local_check_only = local_check_only;
+        job.check = check;
         Some(job)
     }
 
@@ -167,7 +182,7 @@ impl Workspace {
         Some(SyncJob {
             binding: worker,
             storage,
-            local_check_only: false,
+            check: Check::Full,
         })
     }
 
@@ -185,7 +200,7 @@ impl Workspace {
         Some(SyncJob {
             binding: binding.start_job(),
             storage: profile,
-            local_check_only: false,
+            check: Check::Full,
         })
     }
 
@@ -198,14 +213,40 @@ impl Workspace {
                 entry.files = rows
             }
             if !progress.path.is_empty() && !binding.detach {
-                for (i, row) in entry.files.iter_mut().enumerate() {
-                    row.status = if i < progress.processed {
-                        Status::Done
-                    } else if row.path == progress.path {
-                        Status::Syncing
-                    } else {
-                        Status::Pending
-                    };
+                if binding.control.partial.load(Ordering::Acquire) {
+                    // Incremental progress is relative to the batch, not the
+                    // complete, path-sorted file list displayed by the UI.
+                    if let Some(previous) = &binding.progress
+                        && let Ok(i) = entry
+                            .files
+                            .binary_search_by(|row| row.path.cmp(&previous.path))
+                    {
+                        entry.files[i].status = Status::Done;
+                    }
+                    match entry
+                        .files
+                        .binary_search_by(|row| row.path.cmp(&progress.path))
+                    {
+                        Ok(i) => entry.files[i].status = Status::Syncing,
+                        Err(i) => entry.files.insert(
+                            i,
+                            super::SyncFile {
+                                path: progress.path.clone(),
+                                size: 0,
+                                status: Status::Syncing,
+                            },
+                        ),
+                    }
+                } else {
+                    for (i, row) in entry.files.iter_mut().enumerate() {
+                        row.status = if i < progress.processed {
+                            Status::Done
+                        } else if row.path == progress.path {
+                            Status::Syncing
+                        } else {
+                            Status::Pending
+                        };
+                    }
                 }
             }
             binding.progress = Some(progress);
@@ -234,7 +275,8 @@ impl Workspace {
         }
         let entry = &mut self.entries[index];
         let binding = entry.binding.as_mut().unwrap();
-        let initial_changed = binding.initial != result.initial || binding.paused != result.paused;
+        let initial_changed =
+            binding.initializing != result.initializing || binding.paused != result.paused;
         // The user can edit the next run while the current transfer is in flight.
         result.schedule = binding.schedule;
         result.settings_error = binding.settings_error;
@@ -268,37 +310,57 @@ impl Binding {
         self.error = Some(message.to_owned());
     }
 
-    pub(super) fn sync_with_progress(
+    pub(super) fn sync_scope(
         &mut self,
         storage: &Storage,
-        report: impl FnMut(usize, usize, &str),
-    ) {
-        self.sync_with_recycle(
-            storage,
-            |path| trash::delete(path).map_err(|_| RECYCLE),
-            report,
-        );
-    }
-
-    pub(super) fn sync_with_recycle(
-        &mut self,
-        storage: &Storage,
+        local_only: bool,
         recycle: impl Fn(&Path) -> Result<()>,
         mut report: impl FnMut(usize, usize, &str),
     ) {
         self.paused = false;
         self.pending.clear();
-        self.decision = None;
         let mut current = None;
         let mut changed = false;
+        let mut partial = false;
         let result = self.load_snapshot().and_then(|_guard| {
             #[cfg(windows)]
-            if let Some(id) = self.drive_id {
-                self.connect_drive(storage, id)?;
+            self.connect_drive(storage, self.drive_id)?;
+            // Drain before examining any paths. Saves during this run stay queued.
+            #[cfg(windows)]
+            let scope = {
+                let events = self
+                    .connection
+                    .as_ref()
+                    .ok_or(super::DRIVE_BUSY)?
+                    .changes(&self.local)?;
+                if local_only && !self.initializing && self.review_message().is_none() {
+                    if let Some(events) = events {
+                        self.changed_files(events, &super::local::Rules::parse(&self.excludes)?)?
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            #[cfg(not(windows))]
+            let scope = None;
+            partial = scope.is_some();
+            self.control.partial.store(partial, Ordering::Release);
+            if scope.as_ref().is_some_and(|keys| keys.is_empty()) {
+                return Ok(());
             }
+            changed |= self.conflict_copy.take().is_some();
             let result = run(storage, async |op| {
-                self.transfer(&op, &mut current, &recycle, &mut report, &mut changed)
-                    .await
+                self.transfer(
+                    &op,
+                    scope,
+                    &mut current,
+                    &recycle,
+                    &mut report,
+                    &mut changed,
+                )
+                .await
             });
             // Preserve partial results on failure, but avoid rewriting idle snapshots.
             if changed {
@@ -307,7 +369,9 @@ impl Binding {
             result
         });
         self.progress = None;
-        self.last_attempt = Some(Instant::now());
+        if !partial || result.is_err() {
+            self.last_attempt = Some(Instant::now());
+        }
         self.control.rows.lock().unwrap().take();
         self.approved = None;
         self.retryable = result.is_err_and(SyncError::retryable);

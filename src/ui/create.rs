@@ -1,7 +1,7 @@
 use super::{MainApp, Route};
 use crate::{
     cloud::Storage,
-    sync::{self, Binding, Origin, SyncSchedule},
+    sync::{self, Binding, SyncSchedule},
     workspace::Kind,
 };
 use gpui_kit::{
@@ -24,11 +24,7 @@ use std::path::PathBuf;
 struct CreateForm {
     owner: WeakEntity<MainApp>,
     kind: Kind,
-    origin: Origin,
-    drive: bool,
     drive_check: bool,
-    drive_interval: Entity<InputState>,
-    auto_sync: bool,
     interval: Entity<InputState>,
     profiles: Vec<Storage>,
     selected: usize,
@@ -40,7 +36,6 @@ struct CreateForm {
     name: Entity<InputState>,
     description: Entity<InputState>,
     local: Entity<InputState>,
-    prefix: Entity<InputState>,
     excludes: Entity<InputState>,
     busy: bool,
     error: Option<&'static str>,
@@ -68,11 +63,7 @@ impl CreateForm {
             owner,
             kind,
             profiles,
-            origin: Origin::Cloud,
-            drive: false,
             drive_check: SyncSchedule::NEW.enabled,
-            drive_interval: input("1–1440"),
-            auto_sync: SyncSchedule::NEW.enabled,
             selected: 0,
             folders: vec![],
             folder: None,
@@ -88,24 +79,13 @@ impl CreateForm {
             description: input("选填"),
             local: input("选择或输入本地文件夹路径"),
             excludes: input("选填，如 *.tmp; target; logs/**"),
-            prefix: input("留空时使用上方名称"),
             interval: input("1–1440"),
         };
-        for interval in [&form.interval, &form.drive_interval] {
-            interval.update(cx, |state, cx| {
-                state.set_value(SyncSchedule::NEW.interval_minutes.to_string(), window, cx)
-            });
-        }
+        form.interval.update(cx, |state, cx| {
+            state.set_value(SyncSchedule::NEW.interval_minutes.to_string(), window, cx)
+        });
         form.load_folders(cx);
         form
-    }
-
-    fn schedule_fields(&self) -> (bool, &Entity<InputState>) {
-        if self.drive {
-            (self.drive_check, &self.drive_interval)
-        } else {
-            (self.auto_sync, &self.interval)
-        }
     }
 
     fn load_folders(&mut self, cx: &mut Context<Self>) {
@@ -118,9 +98,6 @@ impl CreateForm {
         let Some(profile) = self.profiles.get(self.selected).cloned() else {
             return;
         };
-        if self.origin == Origin::Local {
-            return;
-        }
         self.loading = true;
         let listing_id = self.listing_id;
         let task = cx
@@ -159,14 +136,6 @@ impl CreateForm {
                             form.local.update(cx, |input, cx| {
                                 input.set_value(path.to_string_lossy().into_owned(), window, cx)
                             });
-                            if form.origin == Origin::Local
-                                && form.name.read(cx).value().is_empty()
-                                && let Some(name) = path.file_name()
-                            {
-                                form.name.update(cx, |input, cx| {
-                                    input.set_value(name.to_string_lossy().into_owned(), window, cx)
-                                });
-                            }
                         }
                     }
                     Ok(Ok(None)) => (),
@@ -197,24 +166,11 @@ impl CreateForm {
         let name = self.name.read(cx).value().trim().to_owned();
         let description = self.description.read(cx).value();
         let local = PathBuf::from(self.local.read(cx).value().trim());
-        let origin = self.origin;
         let app = self.owner.upgrade().ok_or("工作区已关闭")?;
         let workspace = &app.read(cx).workspace;
         workspace.validate_name(self.kind, &name)?;
-        let drive = self.drive;
-        let (enabled, interval) = self.schedule_fields();
-        let schedule = SyncSchedule::from_input(enabled, &interval.read(cx).value())?;
-        let directory = match origin {
-            Origin::Cloud => self.folder.clone().ok_or("请选择已有云端目录")?,
-            Origin::Local => {
-                let custom = self.prefix.read(cx).value();
-                if custom.trim().is_empty() {
-                    name.clone()
-                } else {
-                    custom.trim().to_owned()
-                }
-            }
-        };
+        let schedule = SyncSchedule::from_input(self.drive_check, &self.interval.read(cx).value())?;
+        let directory = self.folder.clone().ok_or("请选择已有云端目录")?;
         let excludes = self.excludes.read(cx).value().trim().to_owned();
         Binding::validate_excludes(&excludes).map_err(sync::SyncError::message)?;
         workspace.validate_directory(&profile, &directory)?;
@@ -224,14 +180,8 @@ impl CreateForm {
         cx.notify();
         window.refresh();
         let task = cx.background_executor().spawn(async move {
-            let binding = Binding::prepare_filtered(
-                &profile, origin, &directory, &local, &reserved, excludes,
-            )?;
-            let binding = if drive {
-                binding.into_drive()?
-            } else {
-                binding
-            };
+            let binding =
+                Binding::prepare_filtered(&profile, &directory, &local, &reserved, excludes)?;
             Ok::<_, sync::SyncError>(binding.with_schedule(schedule))
         });
         cx.spawn_in(window, async move |form, cx| {
@@ -343,7 +293,6 @@ impl CreateForm {
 impl Render for CreateForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let cloud = self.origin == Origin::Cloud;
         let busy = self.busy;
         let field = |label: SharedString| {
             v_flex()
@@ -352,77 +301,11 @@ impl Render for CreateForm {
                 .gap_1()
                 .child(div().font_weight(FontWeight::MEDIUM).child(label))
         };
-        let mode = |origin, drive, id, icon, label| {
-            Button::new(id)
-                .flex_1()
-                .icon(Icon::new(icon))
-                .label(label)
-                .when(self.origin == origin && self.drive == drive, |b| {
-                    b.primary()
-                })
-                .disabled(busy)
-                .on_click(cx.listener(move |form, _, window, cx| {
-                    if form.origin != origin || form.drive != drive {
-                        form.drive = drive;
-                        form.origin = origin;
-                        form.local
-                            .update(cx, |input, cx| input.set_value("", window, cx));
-                        form.load_folders(cx);
-                        window.refresh();
-                        cx.notify();
-                    }
-                }))
-        };
         let name_label = SharedString::from(format!("{}名称", self.kind.label()));
-        let local_label = if self.drive {
-            "同步盘位置（本机 NTFS 空文件夹）"
-        } else if cloud {
-            "本地目标目录（空文件夹）"
-        } else {
-            "本地源目录"
-        };
-        let first_sync = if cloud {
-            "首次仅拉取所选目录。"
-        } else {
-            "首次上传源目录内所有文件（含隐藏文件，排除 .arcsync 和自定义规则匹配项）。"
-        };
-        let (enabled, interval) = self.schedule_fields();
-        let hint = if self.drive {
-            "Arc 运行时按需下载，保存后自动上传，删除会双向同步。关闭定期检查后，启动时仍会检查云端，也可手动检查。".to_owned()
-        } else {
-            format!(
-                "{first_sync}后续同步时，本地删除会删除云端副本，云端删除会将本地文件移入回收站。"
-            )
-        };
+        let local_label = "同步盘位置（本机 NTFS 空文件夹）";
+        let hint = "文件按需下载，保存后自动上传，删除会双向同步。两端同时修改时，本地文件会加上修改时间另存。";
         v_flex()
             .gap_3()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(mode(
-                        Origin::Cloud,
-                        false,
-                        "from-cloud",
-                        IconName::CloudDownload,
-                        "从云端拉取",
-                    ))
-                    .child(mode(
-                        Origin::Local,
-                        false,
-                        "from-local",
-                        IconName::CloudUpload,
-                        "从本地上传",
-                    ))
-                    .when(cfg!(windows), |row| {
-                        row.child(mode(
-                            Origin::Cloud,
-                            true,
-                            "sync-drive",
-                            IconName::Cloud,
-                            "同步盘",
-                        ))
-                    }),
-            )
             .child(
                 h_flex()
                     .gap_3()
@@ -444,39 +327,26 @@ impl Render for CreateForm {
                     ),
             )
             .child(field("云端存储 · Bucket".into()).child(self.picker(true, cx)))
-            .map(|body| {
-                if cloud {
-                    body.child(
-                        field("已有云端目录".into()).child(
-                            h_flex()
-                                .gap_2()
-                                .child(div().flex_1().min_w_0().child(self.picker(false, cx)))
-                                .child(
-                                    Button::new("refresh-folders")
-                                        .outline()
-                                        .icon(Icon::new(IconName::RefreshCw))
-                                        .tooltip("刷新云端目录")
-                                        .accessibility_label("刷新云端目录")
-                                        .disabled(busy || self.loading)
-                                        .loading(self.loading)
-                                        .on_click(cx.listener(|form, _, _, cx| {
-                                            form.load_folders(cx);
-                                            cx.notify();
-                                        })),
-                                ),
+            .child(
+                field("已有云端目录".into()).child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(self.picker(false, cx)))
+                        .child(
+                            Button::new("refresh-folders")
+                                .outline()
+                                .icon(Icon::new(IconName::RefreshCw))
+                                .tooltip("刷新云端目录")
+                                .accessibility_label("刷新云端目录")
+                                .disabled(busy || self.loading)
+                                .loading(self.loading)
+                                .on_click(cx.listener(|form, _, _, cx| {
+                                    form.load_folders(cx);
+                                    cx.notify();
+                                })),
                         ),
-                    )
-                } else {
-                    body.child(
-                        field("新建云端目录".into()).child(
-                            Input::new(&self.prefix)
-                                .id("new-prefix")
-                                .aria_label("新建云端目录")
-                                .disabled(busy),
-                        ),
-                    )
-                }
-            })
+                ),
+            )
             .child(
                 field(local_label.into()).child(
                     h_flex()
@@ -513,19 +383,11 @@ impl Render for CreateForm {
                     .gap_2()
                     .child(
                         Switch::new("new-auto-sync")
-                            .label(if self.drive {
-                                "定期检查云端更新"
-                            } else {
-                                "自动同步"
-                            })
-                            .checked(enabled)
+                            .label("定期检查云端更新")
+                            .checked(self.drive_check)
                             .disabled(busy)
                             .on_change(cx.listener(|form, enabled: &bool, _, cx| {
-                                if form.drive {
-                                    form.drive_check = *enabled;
-                                } else {
-                                    form.auto_sync = *enabled;
-                                }
+                                form.drive_check = *enabled;
                                 form.error = None;
                                 cx.notify();
                             })),
@@ -533,11 +395,11 @@ impl Render for CreateForm {
                     .child(div().flex_1())
                     .child("检查间隔")
                     .child(
-                        Input::new(interval)
+                        Input::new(&self.interval)
                             .id("new-sync-interval")
                             .aria_label("检查间隔（分钟）")
                             .w_20()
-                            .disabled(busy || !enabled),
+                            .disabled(busy || !self.drive_check),
                     )
                     .child("分钟"),
             )
@@ -604,11 +466,6 @@ impl MainApp {
                 let form = cx.new(|cx| CreateForm::new(owner, kind, profiles, window, cx));
                 window.open_dialog(cx, move |dialog, _, cx| {
                     let busy = form.read(cx).busy;
-                    let action = match form.read(cx).origin {
-                        Origin::Cloud if form.read(cx).drive => "创建同步盘",
-                        Origin::Cloud => "拉取到本地",
-                        Origin::Local => "创建并上传",
-                    };
                     let confirm = form.clone();
                     let submit = form.clone();
                     let cancel = form.clone();
@@ -639,7 +496,11 @@ impl MainApp {
                                         .primary()
                                         .disabled(busy)
                                         .loading(busy)
-                                        .label(if busy { "正在验证…" } else { action })
+                                        .label(if busy {
+                                            "正在验证…"
+                                        } else {
+                                            "创建同步盘"
+                                        })
                                         .on_click(move |_, window, cx| {
                                             submit.update(cx, |form, cx| form.submit(window, cx))
                                         }),

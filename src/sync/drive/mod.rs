@@ -5,7 +5,9 @@ use placeholder::*;
 pub(super) use placeholder::{placeholder, state};
 mod provider;
 mod reconcile;
-pub(super) use reconcile::{mark_resolved, remove_clean};
+mod shell;
+mod watch;
+pub(super) use reconcile::remove_clean;
 
 use super::*;
 pub(super) use provider::Connection;
@@ -76,4 +78,9 @@ fn check(hr: i32, error: SyncError) -> Result<()> {
     } else {
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(super) fn directory_synced(path: &Path) -> bool {
+    matches!(directory_status(&attributes(path).unwrap()), Ok(Some(true)))
 }

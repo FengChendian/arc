@@ -59,7 +59,7 @@ impl Session {
     // slashes. Use the same S3 service writer, with a create-only precondition.
     pub async fn create_marker(&self, path: &str) -> Result<String> {
         if let Some(oss) = &self.oss {
-            return oss.create(self, path, vec![]).await;
+            return oss.put(self, path, None, vec![]).await;
         }
         use opendal::{
             options::WriteOptions,
@@ -74,6 +74,14 @@ impl Session {
         let mut writer = service.write(self.context(), path, args).map_err(remote)?;
         let meta = writer.close().await.map_err(remote)?;
         Ok(meta.etag().unwrap_or_default().to_owned())
+    }
+
+    pub async fn object(&self, key: &str) -> Result<Option<Object>> {
+        match self.stat(key).await {
+            Ok(meta) => Ok(Some(Object::from_meta(&meta)?)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(remote(e)),
+        }
     }
 
     pub async fn objects(
@@ -99,13 +107,8 @@ impl Session {
             if !path.split('/').all(valid_component) {
                 return Err(UNSAFE);
             }
-            let meta = item.metadata();
-            let tag = meta
-                .etag()
-                .filter(|s| !s.is_empty())
-                .ok_or("云端未返回文件版本，无法安全同步")?;
             if objects
-                .insert(key.to_owned(), (tag.to_owned(), meta.content_length()))
+                .insert(key.to_owned(), Object::from_meta(item.metadata())?)
                 .is_some()
             {
                 return Err(SyncError::InvalidListing);
@@ -114,7 +117,26 @@ impl Session {
         Ok(objects)
     }
 }
-pub(super) type Objects = BTreeMap<String, (String, u64)>;
+pub(super) struct Object {
+    pub version: (String, u64),
+    pub modified: Option<std::time::SystemTime>,
+}
+impl Object {
+    fn from_meta(meta: &opendal::Metadata) -> Result<Self> {
+        let tag = meta
+            .etag()
+            .filter(|s| !s.is_empty())
+            .ok_or("云端未返回文件版本，无法安全同步")?;
+        Ok(Self {
+            version: (tag.to_owned(), meta.content_length()),
+            modified: meta
+                .last_modified()
+                .map(Into::into)
+                .filter(|t| *t >= std::time::UNIX_EPOCH),
+        })
+    }
+}
+pub(super) type Objects = BTreeMap<String, Object>;
 
 // The S3 decoder defaults missing Contents to an empty list. Validate the
 // envelope of every page before an empty result can authorize any deletion.

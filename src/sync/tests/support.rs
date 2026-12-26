@@ -111,7 +111,15 @@ pub(super) const AUTOMATIC: SyncSchedule = SyncSchedule {
 
 impl Binding {
     pub(super) fn sync(&mut self, storage: &Storage) {
-        self.sync_with_progress(storage, |_, _, _| {});
+        self.sync_with_recycle(storage, |_| Err(RECYCLE), |_, _, _| {});
+    }
+    pub(super) fn sync_with_recycle(
+        &mut self,
+        storage: &Storage,
+        recycle: impl Fn(&Path) -> Result<()>,
+        report: impl FnMut(usize, usize, &str),
+    ) {
+        self.sync_scope(storage, false, recycle, report);
     }
 }
 

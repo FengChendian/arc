@@ -1,5 +1,5 @@
 use super::{MainApp, Route, panel};
-use crate::sync::{Binding, ConflictInfo, Origin};
+use crate::sync::{Binding, Origin};
 use gpui_kit::{
     assets::IconName,
     component::{
@@ -13,24 +13,6 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-
-impl ConflictInfo<'_> {
-    fn action_label(&self, source: Origin) -> Option<&'static str> {
-        match source {
-            Origin::Local if self.allow_local => Some(if self.cloud_exists {
-                "用本地覆盖云端"
-            } else {
-                "恢复云端副本"
-            }),
-            Origin::Cloud if self.allow_cloud => Some(if self.local_exists {
-                "用云端覆盖本地"
-            } else {
-                "恢复本地副本"
-            }),
-            _ => None,
-        }
-    }
-}
 
 impl MainApp {
     fn edit_interval(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -65,53 +47,41 @@ impl MainApp {
             return;
         };
         let binding = self.workspace.entries[index].binding.as_ref().unwrap();
-        let drive = binding.is_drive();
         if let Ok(schedule) = binding.schedule.with_minutes(&input.read(cx).value())
             && self.workspace.set_schedule(index, schedule)
         {
             self.interval_editor = None;
-            if !drive {
-                self.sync_due(cx);
-            }
         }
         cx.notify();
     }
 
     fn schedule_controls(&self, index: usize, binding: &Binding, cx: &Context<Self>) -> Div {
         let schedule = binding.schedule;
-        let drive = binding.is_drive();
         let row = h_flex()
             .gap_2()
             .child(
                 Switch::new(("auto-sync", index))
                     .small()
-                    .label(if drive {
-                        "定期检查云端更新"
-                    } else {
-                        "自动同步"
-                    })
+                    .label("定期检查云端更新")
                     .checked(schedule.enabled)
                     .on_change(cx.listener(move |app, enabled: &bool, _, cx| {
                         let mut schedule = schedule;
                         schedule.enabled = *enabled;
-                        if app.workspace.set_schedule(index, schedule) {
-                            if !drive {
-                                app.sync_due(cx);
-                            } else if !*enabled
-                                && app
-                                    .interval_editor
-                                    .as_ref()
-                                    .is_some_and(|(i, _)| *i == index)
-                            {
-                                app.interval_editor = None;
-                            }
+                        if app.workspace.set_schedule(index, schedule)
+                            && !*enabled
+                            && app
+                                .interval_editor
+                                .as_ref()
+                                .is_some_and(|(i, _)| *i == index)
+                        {
+                            app.interval_editor = None;
                         }
                         cx.notify();
                     })),
             )
             .child(div().flex_1());
         let mut controls = v_flex().gap_1();
-        let show_interval = !drive || schedule.enabled;
+        let show_interval = schedule.enabled;
         let row = row.when(show_interval, |row| {
             row.child(
                 div()
@@ -191,22 +161,16 @@ impl MainApp {
             .map(|rest| format!(r"\\{rest}"))
             .unwrap_or_else(|| path.trim_start_matches(r"\\?\").to_owned());
         let running = binding.progress.is_some();
-        let label = match (running, binding.initial) {
-            (true, _) if binding.detaching() => "正在解绑…",
-            (true, _) if binding.stopping() => "正在停止…",
-            (false, _) if binding.paused => "继续同步",
-            (true, _) if binding.is_drive() => "正在检查…",
-            (false, _) if binding.is_drive() && binding.error.is_none() => "立即检查",
-            (true, Some(Origin::Cloud)) => "正在拉取…",
-            (true, Some(Origin::Local)) => "正在上传…",
-            (true, None) => "正在同步…",
-            (false, _) if binding.error.is_some() => "重试",
-            (false, Some(_)) => "继续同步",
-            _ => "立即同步",
+        let label = match running {
+            true if binding.detaching() => "正在解绑…",
+            true if binding.stopping() => "正在停止…",
+            true => "正在检查…",
+            false if binding.paused => "继续同步",
+            false if binding.error.is_some() => "重试",
+            false => "立即检查",
         };
         let entry = &self.workspace.entries[index];
         let tasks = self.route == Route::Tasks;
-        let hint = "新增和修改会双向同步。对于已同步的文件，本地删除会同时删除云端副本，云端删除会将本地副本移入回收站。若另一端已修改，同步将停止。";
         panel(cx)
             .p_4()
             .gap_2()
@@ -271,10 +235,8 @@ impl MainApp {
             )
             .child(self.sync_actions(index,binding,cx))
             .when_some(binding.progress.as_ref(), |panel, progress| {
-                let message = if binding.is_drive() && progress.total == 0 {
+                let message = if progress.total == 0 {
                     "正在检查同步盘…".into()
-                } else if progress.total == 0 {
-                    "正在扫描本地和云端目录…".into()
                 } else {
                     format!(
                         "已处理 {} / {}  ·  {}",
@@ -287,19 +249,15 @@ impl MainApp {
                 })
             })
             .when(binding.paused && !running,|panel|panel.child("自动任务已暂停，点击「继续同步」恢复。"))
-            .when(binding.is_drive() && !binding.paused, |panel| panel.child(
+            .when(!binding.paused, |panel| panel.child(
                 div().text_xs().text_color(cx.theme().muted_foreground)
                     .child("同步盘 · 保存后自动上传，删除会双向同步。关闭定期检查后，启动时仍会检查云端，也可点击「立即检查」。")
             ))
             .child(self.schedule_controls(index, binding, cx))
-            .when(!tasks && !binding.is_drive(), |panel| {
-                panel.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(hint),
-                )
-            })
+            .when(binding.shell_unavailable(), |panel| panel.child(
+                div().text_xs().text_color(cx.theme().muted_foreground)
+                    .child("资源管理器同步状态图标不可用。可在此查看同步状态。")
+            ))
             .when_some(binding.error.clone(), |panel, error| {
                 let error = if binding.paused {error} else if binding.will_retry() {
                     format!("{error}（稍后自动重试）")
@@ -345,26 +303,6 @@ impl MainApp {
             return row;
         }
         let mut actions = v_flex().gap_2();
-        if let Some(conflict) = binding.conflict() {
-            let key = conflict.key;
-            let mut row = h_flex().gap_2();
-            for (side, id) in [(Origin::Local, "keep-local"), (Origin::Cloud, "keep-cloud")] {
-                if let Some(label) = conflict.action_label(side) {
-                    row = row.child(
-                        Button::new((id, index))
-                            .small()
-                            .outline()
-                            .label(label)
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                app.review_sync(index, Some(side), cx)
-                            })),
-                    );
-                }
-            }
-            actions = actions
-                .child(div().child(format!("冲突文件 · {key}")))
-                .child(row)
-        }
         if let Some(deletes) = binding.deletion_list() {
             let count = deletes.len();
             let list = v_flex()
@@ -387,9 +325,7 @@ impl MainApp {
                         .small()
                         .outline()
                         .label(format!("确认删除以上 {count} 项"))
-                        .on_click(
-                            cx.listener(move |app, _, _, cx| app.review_sync(index, None, cx)),
-                        ),
+                        .on_click(cx.listener(move |app, _, _, cx| app.review_sync(index, cx))),
                 ),
             );
         }
@@ -425,11 +361,11 @@ impl MainApp {
         )
     }
 
-    fn review_sync(&mut self, index: usize, side: Option<Origin>, cx: &mut Context<Self>) {
+    fn review_sync(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.workspace.entries[index]
             .binding
             .as_mut()
-            .is_some_and(|b| b.approve(side))
+            .is_some_and(Binding::approve_deletes)
         {
             self.sync_entry(index, cx)
         }
@@ -481,41 +417,5 @@ impl MainApp {
                     true
                 })
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{ConflictInfo, Origin};
-
-    #[test]
-    fn conflict_labels_distinguish_overwrite_from_restore() {
-        for (source, other, overwrite, restore) in [
-            (
-                Origin::Cloud,
-                Origin::Local,
-                "用云端覆盖本地",
-                "恢复本地副本",
-            ),
-            (
-                Origin::Local,
-                Origin::Cloud,
-                "用本地覆盖云端",
-                "恢复云端副本",
-            ),
-        ] {
-            let mut conflict = ConflictInfo {
-                key: "a",
-                local_exists: true,
-                cloud_exists: true,
-                allow_local: source == Origin::Local,
-                allow_cloud: source == Origin::Cloud,
-            };
-            assert_eq!(conflict.action_label(other), None);
-            assert_eq!(conflict.action_label(source), Some(overwrite));
-            conflict.local_exists = source == Origin::Local;
-            conflict.cloud_exists = source == Origin::Cloud;
-            assert_eq!(conflict.action_label(source), Some(restore));
-        }
     }
 }

@@ -13,7 +13,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 impl EventEmitter<SyncCommand> for MainApp {}
 
@@ -35,18 +35,9 @@ impl MainApp {
                 cx.background_executor()
                     .timer(sync::AUTO_SYNC_POLL_INTERVAL)
                     .await;
-                if app.update(cx, |app, cx| app.sync_due(cx)).is_err() {
-                    break;
-                }
             }
         })
         .detach();
-    }
-
-    pub(super) fn sync_due(&mut self, cx: &mut Context<Self>) {
-        if let Some(index) = self.workspace.next_auto_sync(Instant::now()) {
-            self.sync_entry(index, cx);
-        }
     }
 
     pub(super) fn sync_entry(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -91,7 +82,6 @@ impl MainApp {
             let result = task.await;
             _ = app.update(cx, |app, cx| {
                 app.workspace.finish_sync(index, result);
-                app.sync_due(cx);
                 cx.notify();
             });
         })

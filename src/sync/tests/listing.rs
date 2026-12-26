@@ -1,6 +1,8 @@
 use super::*;
 
 #[test]
+#[cfg(windows)]
+#[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
 fn missing_or_mismatched_list_scope_cannot_authorize_deletion() {
     let page = listing("");
     for bad in [
@@ -13,15 +15,10 @@ fn missing_or_mismatched_list_scope_cannot_authorize_deletion() {
         listing("<Prefix>docs/</Prefix>"),
         listing("<ContinuationToken>stale</ContinuationToken>"),
     ] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = Root::new();
         let list = many(&["a"]);
-        let (s, rx) = server(vec![
-            (OK, list.clone()),
-            (OK, list),
-            (OK, "1".into()),
-            (OK, bad),
-        ]);
-        let mut b = Binding::prepare(&s, Origin::Cloud, "docs", dir.path(), &[]).unwrap();
+        let (s, rx) = server(vec![(OK, list.clone()), (OK, list), (OK, bad)]);
+        let mut b = Binding::prepare(&s, "docs", dir.path(), &[]).unwrap();
         b.sync(&s);
         assert_eq!(b.error, None);
         b.sync_with_recycle(&s, |_| panic!("wrong scope"), |_, _, _| {});
@@ -30,14 +27,16 @@ fn missing_or_mismatched_list_scope_cannot_authorize_deletion() {
             Some(SyncError::InvalidListing.message())
         );
         assert!(b.deletion_list().is_none());
-        assert_eq!(fs::read(dir.path().join("a")).unwrap(), b"1");
+        assert!(dir.path().join("a").is_file());
         assert!(rx.try_iter().all(|r| r.starts_with("GET ")));
     }
 }
 
 #[test]
+#[cfg(windows)]
+#[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
 fn nonempty_directory_objects_are_rejected_before_sync_or_deletion() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = Root::new();
     let marker = object("docs/sub/", "dir", 0);
     let bad = object("docs/sub/", "payload", 512);
     let (s, rx) = server(vec![
@@ -46,11 +45,9 @@ fn nonempty_directory_objects_are_rejected_before_sync_or_deletion() {
         (OK, marker),
         (OK, bad),
     ]);
-    let err = Binding::prepare(&s, Origin::Cloud, "docs", dir.path(), &[])
-        .err()
-        .unwrap();
+    let err = Binding::prepare(&s, "docs", dir.path(), &[]).err().unwrap();
     assert!(err.message().contains("非空对象"));
-    let mut b = Binding::prepare(&s, Origin::Cloud, "docs", dir.path(), &[]).unwrap();
+    let mut b = Binding::prepare(&s, "docs", dir.path(), &[]).unwrap();
     b.sync(&s);
     assert_eq!(b.error, None);
     fs::remove_dir(dir.path().join("sub")).unwrap();
@@ -72,16 +69,19 @@ fn truncated(page: &str, next: &str) -> String {
 
 #[test]
 fn unsupported_conditional_put_is_not_a_network_outage() {
-    let dir = tempfile::tempdir().unwrap();
     let (storage, rx) = server(vec![
         (OK, listing_for("", "<CommonPrefixes><Prefix>other/</Prefix></CommonPrefixes>")),
         (OK, listing("")),
         ("400 Bad Request", "<Error><Code>NotImplemented</Code><Message>private</Message><Header>If-None-Match</Header></Error>".into()),
     ]);
     assert_eq!(directories(&storage).unwrap(), ["other"]);
-    let err = Binding::prepare(&storage, Origin::Local, "docs", dir.path(), &[])
-        .err()
-        .unwrap();
+    let err = run(&storage, async |op| {
+        op.objects("docs/", &local::Rules::parse("")?, &Default::default())
+            .await?;
+        op.create_marker("docs/").await
+    })
+    .err()
+    .unwrap();
     assert!(rx.try_iter().nth(2).unwrap().contains("if-none-match: *"));
     assert!(!err.retryable(), "{err}");
     assert!(err.message().contains("条件写入") && !err.message().contains("private"));
@@ -89,7 +89,6 @@ fn unsupported_conditional_put_is_not_a_network_outage() {
 
 #[test]
 fn marker_creation_does_not_overwrite_an_object_created_after_listing() {
-    let dir = tempfile::tempdir().unwrap();
     let (s, rx) = server(vec![
         (OK, listing("")),
         (
@@ -97,7 +96,11 @@ fn marker_creation_does_not_overwrite_an_object_created_after_listing() {
             "<Error><Code>PreconditionFailed</Code></Error>".into(),
         ),
     ]);
-    let result = Binding::prepare(&s, Origin::Local, "docs", dir.path(), &[]);
+    let result = run(&s, async |op| {
+        op.objects("docs/", &local::Rules::parse("")?, &Default::default())
+            .await?;
+        op.create_marker("docs/").await
+    });
     assert_eq!(result.err(), Some(CONFLICT));
     let calls: Vec<_> = rx.try_iter().collect();
     assert_eq!(calls.len(), 2);
@@ -106,6 +109,8 @@ fn marker_creation_does_not_overwrite_an_object_created_after_listing() {
 }
 
 #[test]
+#[cfg(windows)]
+#[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
 fn invalid_continuations_stop_before_publishing_first_page() {
     let first = many(&["a"]);
     let next = listing("<ContinuationToken>next</ContinuationToken>");
@@ -115,13 +120,13 @@ fn invalid_continuations_stop_before_publishing_first_page() {
         truncated(&next, "next"),
         next.replace("docs/", "other/"),
     ] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = Root::new();
         let (s, rx) = server(vec![
             (OK, first.clone()),
             (OK, truncated(&first, "next")),
             (OK, bad),
         ]);
-        let mut b = Binding::prepare(&s, Origin::Cloud, "docs", dir.path(), &[]).unwrap();
+        let mut b = Binding::prepare(&s, "docs", dir.path(), &[]).unwrap();
         b.sync(&s);
         assert_eq!(
             b.error.as_deref(),
@@ -133,8 +138,10 @@ fn invalid_continuations_stop_before_publishing_first_page() {
 }
 
 #[test]
+#[cfg(windows)]
+#[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
 fn escaped_prefix_and_continuation_round_trip() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = Root::new();
     let first = object("笔记 & 资料/a", "a", 1);
     let second = object("笔记 & 资料/b", "b", 1).replace(
         "</ListBucketResult>",
@@ -144,14 +151,12 @@ fn escaped_prefix_and_continuation_round_trip() {
         (OK, first.clone()),
         (OK, truncated(&first, "p+2=")),
         (OK, second),
-        (OK, "1".into()),
-        (OK, "2".into()),
     ]);
-    let mut b = Binding::prepare(&s, Origin::Cloud, "笔记 & 资料", dir.path(), &[]).unwrap();
+    let mut b = Binding::prepare(&s, "笔记 & 资料", dir.path(), &[]).unwrap();
     b.sync(&s);
     assert_eq!(b.error, None);
-    assert_eq!(fs::read(dir.path().join("a")).unwrap(), b"1");
-    assert_eq!(fs::read(dir.path().join("b")).unwrap(), b"2");
+    assert!(dir.path().join("a").is_file());
+    assert!(dir.path().join("b").is_file());
     assert!(
         rx.try_iter()
             .nth(2)
