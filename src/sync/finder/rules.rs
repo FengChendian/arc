@@ -47,6 +47,43 @@ impl Track {
 }
 
 impl Binding {
+    // Older builds could commit the new rule but freeze its source deletion.
+    // On explicit detach only, leave both cloud objects intact if the rule
+    // holds the exact original bytes and there is no staged file to lose.
+    pub(super) fn frozen_rule_rename(&self, t: &Track) -> Result<bool> {
+        let [step] = t.pending.as_slice() else {
+            return Ok(false);
+        };
+        if !t.excluded
+            || !step.content.deleted()
+            || step.device != self.drive_id
+            || self.staged(&t.key).try_exists().map_err(|_| LOCAL)?
+        {
+            return Ok(false);
+        }
+        let Some(Content::File { sha256, .. }) = t.base.as_ref().map(|h| &h.step.content) else {
+            return Ok(false);
+        };
+        for rule in self.tracks.values().filter(|r| local::rule_file(&r.key)) {
+            if rule.excluded
+                || !rule.pending.is_empty()
+                || rule.needs_rule()
+                || rule.base.as_ref().is_none_or(|h| {
+                    h.step.device != self.drive_id || h.step.content.digest() != sha256
+                })
+            {
+                continue;
+            }
+            let mut rules = local::Rules::default();
+            let dir = &rule.key[..rule.key.len() - ".ignore".len()];
+            rules.parse(dir, rule.rule_text.as_deref().ok_or(history::BAD)?, None)?;
+            if rules.excludes(&t.key) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     // Keys are ordered so each ancestor's .ignore precedes its descendants.
     // A pending Finder edit is the local tip until reconciliation accepts it.
     pub(super) fn finder_rules(

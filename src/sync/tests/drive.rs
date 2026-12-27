@@ -77,6 +77,23 @@ fn drive_is_persistent_and_never_runs_as_an_ordinary_binding() {
     assert_eq!(workspace.drives_due(), [i]);
 }
 
+// Incremental saves may probe the rule journals of their ancestors, but
+// must never enumerate the entire project or unrelated journal directories.
+fn assert_rule_probes_only(requests: &[String], dirs: &[&str]) {
+    for request in requests.iter().filter(|r| r.contains("list-type")) {
+        let target = request.split_whitespace().nth(1).unwrap();
+        let url = url::Url::parse(&format!("http://localhost{target}")).unwrap();
+        assert!(url.query_pairs().any(|(k, v)| k == "delimiter" && v == "/"));
+        let (_, prefix) = url.query_pairs().find(|(k, _)| k == "prefix").unwrap();
+        assert!(
+            dirs.iter().any(|dir| [".i", ".I"]
+                .iter()
+                .any(|suffix| prefix == format!("docs/.arcsync/history/{dir}{suffix}"))),
+            "{prefix}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
 fn disabled_drive_checks_skip_journal_notifications_but_upload_local_saves() {
@@ -125,14 +142,7 @@ fn disabled_drive_checks_skip_journal_notifications_but_upload_local_saves() {
         );
         w.finish_sync(i, result);
     }
-    assert!(
-        !bucket
-            .lock()
-            .unwrap()
-            .requests
-            .iter()
-            .any(|r| r.contains("list-type"))
-    );
+    assert_rule_probes_only(&bucket.lock().unwrap().requests, &[""]);
 }
 
 #[test]
@@ -526,12 +536,5 @@ fn nested_atomic_save_checks_only_its_remote_version_and_preserves_conflict() {
     b.sync_scope(&s, true, |_| Err(RECYCLE), |_, _, _| {});
     assert_eq!(b.issues().len(), 1);
     assert_eq!(fs::read(path).unwrap(), b"local edit");
-    assert!(
-        !bucket
-            .lock()
-            .unwrap()
-            .requests
-            .iter()
-            .any(|r| r.contains("list-type"))
-    );
+    assert_rule_probes_only(&bucket.lock().unwrap().requests, &["", "sub/"]);
 }

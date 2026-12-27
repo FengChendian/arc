@@ -1,6 +1,41 @@
 use super::*;
 
 #[test]
+fn incremental_saves_detect_new_rule_spellings_and_updates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (storage, bucket) = seeded(&[("keep", "base")]);
+    let mut b = Binding::prepare(&storage, "docs", tmp.path(), &[]).unwrap();
+    let files = BTreeSet::from(["sub/secret.log".to_owned()]);
+    run(&storage, async |op| {
+        assert!(!b.rules_changed(&op, &files).await?);
+        for key in [".ignore", ".IGNORE", "sub/.IgNoRe"] {
+            let path = history::journal_key("docs/", key);
+            let put = |bytes: &[u8]| {
+                bucket
+                    .lock()
+                    .unwrap()
+                    .objects
+                    .insert(path.clone(), bytes.to_vec());
+            };
+            put(b"old");
+            assert!(b.rules_changed(&op, &files).await?);
+            let mut t = history::Track::new(key);
+            t.seen = "old".into();
+            t.seen_tag = Some(op.object(&path).await?.unwrap().version.0);
+            b.tracks.insert(key.to_owned(), t);
+            assert!(!b.rules_changed(&op, &files).await?);
+            put(b"new");
+            assert!(b.rules_changed(&op, &files).await?);
+            bucket.lock().unwrap().objects.remove(&path);
+            assert!(b.rules_changed(&op, &files).await?);
+            b.tracks.remove(key);
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn local_remote_and_incremental_scans_agree_on_directory_rules() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

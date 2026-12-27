@@ -7,6 +7,8 @@ pub(super) const MISSING: SyncError = SyncError::Message("找不到 Finder 项�
 pub(super) const EXPIRED: SyncError = SyncError::Message("Finder 索引已重建");
 const STALE: SyncError = SyncError::Message("Finder 文件版本已改变");
 const EXISTS: SyncError = SyncError::Message("Finder 文件名已被占用");
+pub(in crate::sync) const EXCLUDED: SyncError =
+    SyncError::Message("操作涉及被排除的文件，请先调整 .ignore 规则");
 const AUTH: SyncError = SyncError::Message("请在 Arc 中检查凭据");
 
 #[derive(Deserialize, Default)]
@@ -159,13 +161,10 @@ impl Binding {
         };
         if r.op == "delete" {
             let key = source.ok_or(MISSING)?;
-            let keys = self.subtree(&key);
+            let rules = self.finder_rules(None)?;
+            let keys = self.checked_subtree(&storage, &key, None, &rules)?;
             if key.ends_with('/') && !r.recursive && keys.iter().any(|k| k != &key) {
                 return Err(DRIVE_BUSY);
-            }
-            let rules = self.finder_rules(None)?;
-            if keys.iter().any(|k| rules.excludes(k)) {
-                return Err(UNSAFE);
             }
             for k in keys {
                 self.observe_provider(&k, Content::Deleted)?;
@@ -217,10 +216,10 @@ impl Binding {
             if r.folder && dest.starts_with(src) {
                 return Err(UNSAFE);
             }
-            let keys = self.subtree(src);
+            let keys = self.checked_subtree(&storage, src, Some(&dest), &rules)?;
             if keys.iter().any(|key| {
                 let new = format!("{dest}{}", &key[src.len()..]);
-                rules.excludes(key) || rules.excludes(&new) || self.prefix.len() + new.len() > 1024
+                rules.excludes(&new) || self.prefix.len() + new.len() > 1024
             }) {
                 return Err(UNSAFE);
             }
@@ -240,7 +239,7 @@ impl Binding {
                             &download
                         }
                     };
-                    self.stage_file(&new, path)?
+                    self.stage_file(&new, path, Some(key))?
                 };
                 self.observe_provider(&new, content)?;
             }
@@ -258,7 +257,7 @@ impl Binding {
             let content = if r.folder {
                 Content::Dir
             } else {
-                self.stage_file(&dest, r.path.as_deref().ok_or(UNSAFE)?)?
+                self.stage_file(&dest, r.path.as_deref().ok_or(UNSAFE)?, None)?
             };
             self.observe_provider(&dest, content)?;
         }
@@ -270,15 +269,72 @@ impl Binding {
         transfer::checkpoint(&self.metadata_dir(false)?.join("provider-event"), &true)
     }
 
-    fn subtree(&self, key: &str) -> Vec<String> {
-        self.tracks
-            .iter()
-            .filter(|(k, t)| {
-                (k.as_str() == key || (key.ends_with('/') && k.starts_with(key)))
-                    && t.base.as_ref().is_some_and(|h| !h.step.content.deleted())
-            })
-            .map(|(k, _)| k.clone())
-            .collect()
+    fn checked_subtree(
+        &self,
+        storage: &Storage,
+        key: &str,
+        dest: Option<&str>,
+        rules: &local::Rules,
+    ) -> Result<Vec<String>> {
+        let folder = key.ends_with('/');
+        let mut keys = Vec::new();
+        for (k, t) in self
+            .tracks
+            .range(key.to_owned()..)
+            .take_while(|(k, _)| k.as_str() == key || (folder && k.starts_with(key)))
+        {
+            if !t.pending.is_empty()
+                || t.flight.is_some()
+                || t.blocked.is_some()
+                || t.applying.is_some()
+            {
+                return Err(DRIVE_BUSY);
+            }
+            if t.base.as_ref().is_some_and(|h| !h.step.content.deleted()) {
+                if rules.excludes(k) {
+                    return Err(EXCLUDED);
+                }
+                keys.push(k.clone());
+            }
+        }
+        if keys.is_empty() {
+            return Err(STALE);
+        }
+        if folder {
+            // A fresh peer may have no track at all for an excluded object.
+            // Removing the directory's .ignore would expose those objects.
+            // Check both prefixes before staging even the first destination.
+            run(storage, async |op| {
+                let mut remaining: BTreeSet<_> = keys.iter().map(String::as_str).collect();
+                for dir in std::iter::once(key).chain(dest) {
+                    let prefix = format!("{}{dir}", self.prefix);
+                    let mut listing = op
+                        .lister_with(&prefix)
+                        .recursive(true)
+                        .await
+                        .map_err(remote)?;
+                    while let Some(entry) = listing.next().await {
+                        self.control.check()?;
+                        let entry = entry.map_err(remote)?;
+                        let path = entry.path().strip_prefix(&self.prefix).ok_or(UNSAFE)?;
+                        if !path.starts_with(dir) {
+                            return Err(SyncError::InvalidListing);
+                        }
+                        if rules.excludes(path) {
+                            return Err(EXCLUDED);
+                        }
+                        if dir != key || !remaining.remove(path) {
+                            return Err(STALE);
+                        }
+                    }
+                }
+                if !remaining.is_empty() {
+                    return Err(STALE);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(keys)
     }
 
     fn observe_provider(&mut self, key: &str, content: Content) -> Result<()> {
@@ -299,7 +355,7 @@ impl Binding {
         t.save(&dir)
     }
 
-    fn stage_file(&self, key: &str, source: &Path) -> Result<Content> {
+    fn stage_file(&self, key: &str, source: &Path, moved_from: Option<&str>) -> Result<Content> {
         if !fs::symlink_metadata(source).map_err(|_| LOCAL)?.is_file() {
             return Err(UNSAFE);
         }
@@ -309,7 +365,13 @@ impl Binding {
         let size = std::io::copy(&mut file, &mut temp).map_err(|_| LOCAL)?;
         if local::rule_file(key) {
             let text = fs::read_to_string(temp.path()).map_err(|_| UNSAFE)?;
-            local::Rules::default().parse("", &text, None)?;
+            let mut rules = local::Rules::default();
+            let dir = &key[..key.len() - ".ignore".len()];
+            rules.parse(dir, &text, None)?;
+            // A new rule must not freeze its own pending source deletion.
+            if moved_from.is_some_and(|old| rules.excludes(old)) {
+                return Err(EXCLUDED);
+            }
         }
         temp.as_file().sync_all().map_err(|_| LOCAL)?;
         let sha256 = self.control.digest(temp.path())?;
@@ -337,6 +399,7 @@ pub unsafe extern "C" fn arc_request(input: *const c_char) -> *mut c_char {
             AUTH => "auth",
             STALE | CONFLICT | history::RETRY => "stale",
             EXISTS => "exists",
+            EXCLUDED => "excluded",
             UNSAFE => "invalid",
             _ => "retry",
         };

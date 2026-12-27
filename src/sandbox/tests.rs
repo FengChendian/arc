@@ -174,8 +174,9 @@ fn shared_rules_across_devices(base: &Path, first: &mut Workspace) {
     };
     let (a, i) = add(first, Origin::Local);
     sync(first, i);
-    fs::write(a.join(".ignore"), "*.txt\n").unwrap();
-    fs::write(a.join("sub/.ignore"), "*.tmp\n").unwrap();
+    // Keep the cloud spelling distinct from the lowercase local lookup.
+    fs::write(a.join(".IGNORE"), "*.txt\n").unwrap();
+    fs::write(a.join("sub/.IgNoRe"), "*.tmp\n").unwrap();
     sync(first, i);
 
     // Previously uploaded objects are retained remotely but never created
@@ -197,8 +198,8 @@ fn shared_rules_across_devices(base: &Path, first: &mut Workspace) {
         assert_eq!(result.error, None);
         second.finish_sync(j, result);
     }
-    fs::write(a.join(".ignore"), "*.log\n").unwrap();
-    fs::write(a.join("sub/.ignore"), "*.bak\n").unwrap();
+    fs::write(a.join(".IGNORE"), "*.log\n").unwrap();
+    fs::write(a.join("sub/.IgNoRe"), "*.bak\n").unwrap();
     sync(first, i);
     fs::write(b.join("secret.log"), "must stay private").unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -221,12 +222,12 @@ fn shared_rules_across_devices(base: &Path, first: &mut Workspace) {
     assert_eq!(fs::read(b.join("sub/private.tmp")).unwrap(), b"old");
     // Concurrent rule edits must not allow ordinary files through before
     // the user resolves the conflict.
-    fs::write(a.join(".ignore"), "*.dat\n").unwrap();
+    fs::write(a.join(".IGNORE"), "*.dat\n").unwrap();
     fs::write(b.join(".ignore"), "*.bak\n").unwrap();
     fs::write(b.join("blocked.dat"), "private").unwrap();
     sync(first, i);
     let result = second.begin_sync(j).unwrap().run(|_, _, _| {});
-    assert_eq!(result.issues()[0].0, ".ignore");
+    assert_eq!(result.issues()[0].0, ".IGNORE");
     second.finish_sync(j, result);
     let op = cloud::operator(first.storage.iter().find(|s| !s.demo).unwrap()).unwrap();
     tokio::runtime::Builder::new_current_thread()

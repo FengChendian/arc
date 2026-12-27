@@ -13,8 +13,12 @@ pub(super) fn listing(body: &str) -> String {
 }
 
 pub(super) fn listing_for(prefix: &str, body: &str) -> String {
+    listing_page(prefix, body, prefix.is_empty())
+}
+
+pub(super) fn listing_page(prefix: &str, body: &str, delimited: bool) -> String {
     let count = body.matches("<Contents>").count() + body.matches("<CommonPrefixes>").count();
-    let delimiter = if prefix.is_empty() {
+    let delimiter = if delimited {
         "<Delimiter>/</Delimiter>"
     } else {
         ""

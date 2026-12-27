@@ -92,6 +92,10 @@ private final class Client {
         case "expired": throw failure(.syncAnchorExpired)
         case "invalid": throw CocoaError(.fileWriteInvalidFileName)
         case "exists": throw failure(.filenameCollision)
+        case "excluded":
+            throw CocoaError(.fileWriteNoPermission, userInfo: [
+                NSLocalizedDescriptionKey: "操作涉及被排除的文件，请先调整 .ignore 规则。"
+            ])
         case "stale":
             signal()
             throw failure(.versionNoLongerAvailable)

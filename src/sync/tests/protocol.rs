@@ -209,7 +209,13 @@ pub(super) fn serve() -> (Storage, Arc<Mutex<Bucket>>) {
                 body = b
                     .next_list
                     .take()
-                    .unwrap_or_else(|| listing_for(prefix, &xml))
+                    .unwrap_or_else(|| {
+                        listing_page(
+                            prefix,
+                            &xml,
+                            query.get("delimiter").is_some_and(|d| d == "/"),
+                        )
+                    })
                     .into_bytes();
             } else if headers
                 .get("if-match")

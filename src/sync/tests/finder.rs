@@ -1,5 +1,5 @@
 use super::*;
-use drive::request::Request;
+use drive::request::{EXCLUDED, Request};
 use serde_json::{Value, json};
 use std::{io::Write, time::Duration};
 
@@ -23,6 +23,127 @@ fn call(b: &mut Binding, s: &Storage, value: Value) -> Result<Value> {
     let r: Request = serde_json::from_value(value).unwrap();
     let _lock = b.load_snapshot()?;
     b.provider_request(s, &r)
+}
+
+#[test]
+fn finder_rejects_partial_directory_moves_and_deletes_before_writing() {
+    let (s, bucket) = protocol::seeded(&[
+        ("tree/.ignore", "*.log\n"),
+        ("tree/sub/secret.log", "hidden"),
+        ("tree/view", "visible"),
+        ("keep", "other"),
+    ]);
+    let (_tmp, mut b) = mount(&s);
+    let list = |b: &mut Binding| call(b, &s, json!({"op":"list","id":"working"})).unwrap();
+    let before = list(&mut b);
+    let folder = &before["items"][1];
+    assert_eq!(folder["name"], "tree");
+    assert!(!before.to_string().contains("secret.log"));
+    let original = bucket.lock().unwrap().objects.clone();
+    for op in ["modify", "delete"] {
+        let request = json!({"op":op,"id":folder["id"],"version":folder["version"],
+            "parent":"root","name":"moved","folder":true,"recursive":true});
+        assert_eq!(call(&mut b, &s, request), Err(EXCLUDED));
+        assert_eq!(bucket.lock().unwrap().objects, original);
+        assert!(b.tracks.values().all(|t| t.pending.is_empty()));
+        assert_eq!(list(&mut b), before);
+    }
+}
+
+#[test]
+fn finder_moves_and_deletes_complete_directories_with_rules() {
+    let (s, bucket) = protocol::seeded(&[
+        ("tree/.ignore", "*.log\n"),
+        ("tree/view", "visible"),
+        ("keep", "other"),
+    ]);
+    let (_tmp, mut b) = mount(&s);
+    let list = call(&mut b, &s, json!({"op":"list","id":"root"})).unwrap();
+    let folder = &list["items"][1];
+    let moved = call(
+        &mut b,
+        &s,
+        json!({"op":"modify","id":folder["id"],
+        "version":folder["version"],"parent":"root","name":"moved","folder":true}),
+    )
+    .unwrap();
+    let item = &moved["item"];
+    assert_eq!(item["id"], folder["id"]);
+    {
+        let state = bucket.lock().unwrap();
+        assert_eq!(state.objects["docs/moved/.ignore"], b"*.log\n");
+        assert_eq!(state.objects["docs/moved/view"], b"visible");
+        assert!(!state.objects.keys().any(|k| k.starts_with("docs/tree/")));
+    }
+    call(
+        &mut b,
+        &s,
+        json!({"op":"delete","id":item["id"],
+        "version":item["version"],"recursive":true}),
+    )
+    .unwrap();
+    let state = bucket.lock().unwrap();
+    assert!(!state.objects.keys().any(|k| k.starts_with("docs/moved/")));
+    assert_eq!(state.objects["docs/keep"], b"other");
+}
+
+#[test]
+fn finder_rule_rename_checks_source_before_staging_and_can_detach() {
+    let (s, bucket) = protocol::seeded(&[("rules.txt", "*.txt\n"), ("keep", "other")]);
+    let (tmp, mut b) = mount(&s);
+    let list = call(&mut b, &s, json!({"op":"list","id":"root"})).unwrap();
+    let src = &list["items"][1];
+    let mut rename = json!({"op":"modify","id":src["id"],"version":src["version"],
+        "parent":"root","name":".IgNoRe"});
+    let original = bucket.lock().unwrap().objects.clone();
+    assert_eq!(call(&mut b, &s, rename.clone()), Err(EXCLUDED));
+    assert_eq!(bucket.lock().unwrap().objects, original);
+    assert!(!b.staged(".IgNoRe").exists());
+    b.remove_domain().unwrap();
+
+    // A rename that leaves the source visible must still work, including
+    // when Finder supplies new content in the same operation.
+    let changed = tmp.path().join("changed");
+    fs::write(&changed, "*.tmp\n").unwrap();
+    rename["path"] = json!(changed);
+    let moved = call(&mut b, &s, rename).unwrap();
+    assert_eq!(moved["item"]["id"], src["id"]);
+    assert!(
+        !bucket
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key("docs/rules.txt")
+    );
+    b.remove_domain().unwrap();
+}
+
+#[test]
+fn finder_can_detach_after_legacy_rule_rename_without_losing_edits() {
+    let (s, bucket) = protocol::seeded(&[("rules.txt", "*.txt\n"), ("keep", "other")]);
+    let (tmp, mut b) = mount(&s);
+    let path = tmp.path().join("rules");
+    fs::write(&path, "*.txt\n").unwrap();
+    call(
+        &mut b,
+        &s,
+        json!({"op":"create","name":".ignore","parent":"root","path":path}),
+    )
+    .unwrap();
+    // Simulate the source deletion left behind by an earlier release.
+    let dir = b.history_dir().unwrap();
+    let t = b.tracks.get_mut("rules.txt").unwrap();
+    assert!(t.excluded);
+    t.observe(history::Content::Deleted, b.drive_id);
+    t.save(&dir).unwrap();
+    let original = bucket.lock().unwrap().objects.clone();
+    let staged = b.staged("rules.txt");
+    fs::write(&staged, "new edit").unwrap();
+    assert!(b.remove_domain().is_err());
+    assert_eq!(fs::read(&staged).unwrap(), b"new edit");
+    fs::remove_file(&staged).unwrap();
+    b.remove_domain().unwrap();
+    assert_eq!(bucket.lock().unwrap().objects, original);
 }
 
 #[test]

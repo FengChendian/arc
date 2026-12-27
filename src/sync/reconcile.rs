@@ -229,30 +229,73 @@ impl Binding {
 
     // A local save can be the first event after a peer changed its rules.
     // Check only the relevant journals before taking the fast upload path.
-    async fn rules_changed(&self, op: &Session, files: &BTreeSet<String>) -> Result<bool> {
+    pub(super) async fn rules_changed(
+        &self,
+        op: &Session,
+        files: &BTreeSet<String>,
+    ) -> Result<bool> {
         let mut checked = BTreeSet::new();
         for file in files {
             for end in std::iter::once(0).chain(file.match_indices('/').map(|(i, _)| i + 1)) {
                 let dir = &file[..end];
-                if !checked.insert(dir) {
-                    continue;
+                if checked.insert(dir) && self.directory_rules_changed(op, dir).await? {
+                    return Ok(true);
                 }
+            }
+        }
+        Ok(false)
+    }
+
+    async fn directory_rules_changed(&self, op: &Session, dir: &str) -> Result<bool> {
+        self.control.check()?;
+        // Object keys are case-sensitive. A peer can create a spelling
+        // we have never seen, so probing only the local spelling is unsafe.
+        let journal = history::journal_key(&self.prefix, &format!("{dir}.ignore"));
+        let Some(parent) = journal.strip_suffix(".ignore.jsonl") else {
+            // Long keys use hashed journals with no searchable prefix.
+            return Ok(true);
+        };
+        for initial in [".i", ".I"] {
+            let prefix = format!("{parent}{initial}");
+            let mut entries = op.lister(&prefix).await.map_err(remote)?;
+            let mut seen = BTreeSet::new();
+            while let Some(entry) = entries.next().await {
                 self.control.check()?;
-                let key = format!("{dir}.ignore");
-                let stat = op.object(&history::journal_key(&self.prefix, &key)).await?;
-                let track = self.tracks.get(&key);
-                if stat.as_ref().map(|o| &o.version.0) != track.and_then(|t| t.seen_tag.as_ref())
-                    || track.is_some_and(|t| {
-                        t.excluded
-                            || t.applying.is_some()
-                            || t.conflict.is_some()
-                            || t.blocked.is_some()
-                            || !t.pending.is_empty()
-                            || t.seen_rev != t.base.as_ref().map(|h| h.step.rev)
-                    })
+                let entry = entry.map_err(remote)?;
+                let name = entry
+                    .path()
+                    .strip_prefix(parent)
+                    .ok_or(SyncError::InvalidListing)?;
+                let Some(name) = name.strip_suffix(".jsonl").filter(|s| local::is_ignore(s)) else {
+                    continue;
+                };
+                let key = format!("{dir}{name}");
+                let Some(t) = self.tracks.get(&key) else {
+                    return Ok(true);
+                };
+                if !seen.insert(key)
+                    || t.seen_tag.is_none()
+                    || entry.metadata().etag() != t.seen_tag.as_deref()
+                    || entry.metadata().content_length() != t.seen.len() as u64
+                    || t.excluded
+                    || t.applying.is_some()
+                    || t.conflict.is_some()
+                    || t.blocked.is_some()
+                    || t.flight.is_some()
+                    || !t.pending.is_empty()
+                    || t.seen_rev != t.base.as_ref().map(|h| h.step.rev)
                 {
                     return Ok(true);
                 }
+            }
+            let start = format!("{dir}{initial}");
+            if self
+                .tracks
+                .range(start.clone()..)
+                .take_while(|(k, _)| k.starts_with(&start))
+                .any(|(k, _)| local::is_ignore(&k[dir.len()..]) && !seen.contains(k))
+            {
+                return Ok(true);
             }
         }
         Ok(false)

@@ -88,14 +88,15 @@ impl Binding {
     pub(super) fn remove_domain(&mut self) -> Result<()> {
         self.check_root()?;
         self.restore_tracks()?;
-        if self.tracks.values().any(|t| {
-            !t.pending.is_empty()
-                || t.conflict.is_some()
+        for t in self.tracks.values() {
+            if t.conflict.is_some()
                 || t.applying.is_some()
                 || t.flight.is_some()
                 || t.blocked.is_some()
-        }) {
-            return Err("同步盘仍有未提交的更改，请完成同步后再解绑".into());
+                || (!t.pending.is_empty() && !self.frozen_rule_rename(t)?)
+            {
+                return Err("同步盘仍有未提交的更改，请完成同步后再解绑".into());
+            }
         }
         #[cfg(not(any(test, feature = "sandbox")))]
         crate::apple::domain(self.drive_id, &self.domain_name(), true)?;
