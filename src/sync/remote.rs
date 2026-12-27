@@ -131,19 +131,22 @@ impl Session {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "sandbox")))]
     pub async fn objects(
         &self,
         prefix: &str,
         rules: &local::Rules,
         control: &job::Control,
     ) -> Result<Objects> {
-        Ok(self.inventory(prefix, rules, control).await?.0)
+        Ok(self
+            .inventory(prefix, |key| rules.excludes(key), control)
+            .await?
+            .0)
     }
     pub async fn inventory(
         &self,
         prefix: &str,
-        rules: &local::Rules,
+        mut excluded: impl FnMut(&str) -> bool,
         control: &job::Control,
     ) -> Result<(Objects, Objects)> {
         let mut logs = Objects::new();
@@ -166,7 +169,7 @@ impl Session {
                 }
                 continue;
             }
-            if key.is_empty() || snapshot::reserved(key) || rules.excludes(key) {
+            if key.is_empty() || snapshot::reserved(key) || excluded(key) {
                 continue;
             }
             let path = key.strip_suffix('/').unwrap_or(key);

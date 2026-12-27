@@ -86,7 +86,7 @@ impl Catalog {
 impl Binding {
     pub(in crate::sync) fn update_catalog(&self) -> Result<Catalog> {
         let mut catalog = Catalog::load(self)?;
-        let rules = local::Rules::parse(&self.excludes)?;
+        let rules = self.finder_rules(None)?;
         let mut live = BTreeMap::new();
         for (key, t) in &self.tracks {
             if rules.excludes(key) {

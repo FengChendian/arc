@@ -14,6 +14,10 @@ pub(in crate::sync) struct Track {
     pub flight: Option<Flight>,
     pub blocked: Option<Intent>,
     pub excluded: bool,
+    // File Provider can evict the visible .ignore at any time.
+    #[cfg(target_os = "macos")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_text: Option<String>,
     pub seen: String,
     pub seen_tag: Option<String>,
     pub seen_rev: Option<Uuid>,

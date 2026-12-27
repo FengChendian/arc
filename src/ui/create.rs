@@ -19,7 +19,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(not(target_os = "macos"), feature = "sandbox"))]
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,7 +72,6 @@ struct CreateForm {
     name: Entity<InputState>,
     description: Entity<InputState>,
     local: Entity<InputState>,
-    excludes: Entity<InputState>,
     busy: bool,
     error: Option<&'static str>,
 }
@@ -118,8 +117,11 @@ impl CreateForm {
                 Kind::Library => "例如「研究文献」",
             }),
             description: input("选填"),
-            local: input("选择或输入本地文件夹路径"),
-            excludes: input("选填，如 *.tmp; target; logs/**"),
+            local: input(if cfg!(feature = "sandbox") {
+                "点击右侧按钮生成独立目录"
+            } else {
+                "选择或输入本地文件夹路径"
+            }),
             interval: input("1–1440"),
         };
         form.interval.update(cx, |state, cx| {
@@ -161,6 +163,18 @@ impl CreateForm {
         .detach();
     }
 
+    #[cfg(feature = "sandbox")]
+    fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match crate::sandbox::new_folder(cfg!(windows) && self.mode != StartMode::FromCloud) {
+            Ok(path) => self.local.update(cx, |input, cx| {
+                input.set_value(path.to_string_lossy().into_owned(), window, cx)
+            }),
+            Err(_) => self.error = Some("无法创建隔离测试目录"),
+        }
+        cx.notify();
+    }
+
+    #[cfg(not(feature = "sandbox"))]
     fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -206,7 +220,7 @@ impl CreateForm {
             .ok_or("请先添加云端存储")?;
         let name = self.name.read(cx).value().trim().to_owned();
         let description = self.description.read(cx).value();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(not(target_os = "macos"), feature = "sandbox"))]
         let local = PathBuf::from(self.local.read(cx).value().trim());
         let app = self.owner.upgrade().ok_or("工作区已关闭")?;
         let workspace = &app.read(cx).workspace;
@@ -217,8 +231,6 @@ impl CreateForm {
             &self.new_folder.read(cx).value(),
             &name,
         )?;
-        let excludes = self.excludes.read(cx).value().trim().to_owned();
-        Binding::validate_excludes(&excludes).map_err(sync::SyncError::message)?;
         workspace.validate_directory(&profile, &directory)?;
         let reserved = workspace.reserved_paths();
         self.error = None;
@@ -226,13 +238,10 @@ impl CreateForm {
         cx.notify();
         window.refresh();
         let task = cx.background_executor().spawn(async move {
-            #[cfg(target_os = "macos")]
-            let binding =
-                Binding::prepare_finder(&profile, &directory, &reserved, excludes, source)?;
-            #[cfg(not(target_os = "macos"))]
-            let binding = Binding::prepare_filtered(
-                &profile, &directory, &local, &reserved, excludes, source,
-            )?;
+            #[cfg(all(target_os = "macos", not(feature = "sandbox")))]
+            let binding = Binding::prepare_finder(&profile, &directory, &reserved, source)?;
+            #[cfg(any(not(target_os = "macos"), feature = "sandbox"))]
+            let binding = Binding::prepare_from(&profile, &directory, &local, &reserved, source)?;
             Ok::<_, sync::SyncError>(binding.with_schedule(schedule))
         });
         cx.spawn_in(window, async move |form, cx| {
@@ -370,18 +379,24 @@ impl Render for CreateForm {
             StartMode::ToExistingFolder => "已有云端空文件夹",
             StartMode::ToNewFolder => "新建云端文件夹（选填）",
         };
-        let local_label = if upload {
+        let local_label = if cfg!(all(target_os = "macos", feature = "sandbox")) {
+            "隔离测试目录"
+        } else if upload {
             "本地源文件夹（本机 NTFS，可包含文件）"
         } else {
-            "同步盘位置（本机 NTFS 空文件夹）"
+            "同步盘位置（本机 NTFS 空文件夹，可含 .ignore）"
         };
-        #[cfg(not(target_os = "macos"))]
-        let hint = if upload {
+        #[cfg(any(not(target_os = "macos"), feature = "sandbox"))]
+        let hint = if cfg!(all(target_os = "macos", feature = "sandbox")) {
+            "仅使用临时目录和内存模拟存储，不会在 Finder 注册同步盘。退出后数据将清空。"
+        } else if cfg!(feature = "sandbox") {
+            "仅使用临时目录和内存模拟存储。上传测试目录自带示例文件，下载测试目录为空。退出后数据将清空。"
+        } else if upload {
             "云端一级文件夹必须为空。原路径保存当前文件，.arcsync 只存元数据。修改和删除双向同步，请只通过 Arc 写入。"
         } else {
             "云端文件按需下载。首次接入普通目录会读取文件建立哈希索引。发生冲突时保留两端内容，等待你选择。"
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", not(feature = "sandbox")))]
         let hint = if upload {
             "将在 Finder 中创建空同步盘。创建成功后，将本地文件拖入同步盘即可上传。"
         } else {
@@ -502,7 +517,7 @@ impl Render for CreateForm {
                         }),
                 ),
             )
-            .when(!cfg!(target_os = "macos"), |form| {
+            .when(cfg!(any(not(target_os = "macos"), feature = "sandbox")), |form| {
                 form.child(
                     field(local_label.into()).child(
                         h_flex()
@@ -513,12 +528,16 @@ impl Render for CreateForm {
                                     .aria_label(local_label)
                                     .flex_1()
                                     .min_w_0()
-                                    .disabled(busy),
+                                    .disabled(busy || cfg!(feature = "sandbox")),
                             )
                             .child(
                                 Button::new("choose-folder")
                                     .outline()
-                                    .label("浏览…")
+                                    .label(if cfg!(feature = "sandbox") {
+                                        "创建测试目录"
+                                    } else {
+                                        "浏览…"
+                                    })
                                     .disabled(busy)
                                     .on_click(
                                         cx.listener(|form, _, window, cx| form.browse(window, cx)),
@@ -528,12 +547,12 @@ impl Render for CreateForm {
                 )
             })
             .child(
-                field("排除规则（用分号分隔）".into()).child(
-                    Input::new(&self.excludes)
-                        .id("new-excludes")
-                        .aria_label("排除规则")
-                        .disabled(busy),
-                ),
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "目录中的 .ignore 会同步到其他设备。每行一条排除规则，例如 *.tmp 或 build/。",
+                    ),
             )
             .child(
                 h_flex()

@@ -1,5 +1,5 @@
 //! Native library loaded by ArcFileProvider.appex. No desktop/UI initialization.
-#![cfg(target_os = "macos")]
+#![cfg(all(target_os = "macos", not(feature = "sandbox")))]
 #![allow(dead_code, unused_imports)]
 mod apple;
 mod cloud;

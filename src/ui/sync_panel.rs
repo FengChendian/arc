@@ -154,9 +154,9 @@ impl MainApp {
             .profile(binding.storage_id)
             .map(|p| format!("{}  ·  {}/{}", p.name, p.bucket, binding.prefix))
             .unwrap_or_else(|| "关联的云端存储不可用".into());
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(not(target_os = "macos"), feature = "sandbox"))]
         let path = binding.local.display().to_string();
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", not(feature = "sandbox")))]
         let path = format!("Finder · 位置 · {}", binding.domain_name());
         #[cfg(windows)]
         let path = path
@@ -306,7 +306,9 @@ impl MainApp {
                         .child("暂停保留断点，取消会放弃当前分片任务。已完成的操作会保留。"),
                 );
             }
-            return row;
+            return row
+                .child(div().flex_1())
+                .child(self.exclusions_button(index, cx));
         }
         let mut actions = v_flex().gap_2();
         for (number, (key, description, options)) in binding.issues().into_iter().enumerate() {
@@ -367,23 +369,8 @@ impl MainApp {
         actions.child(
             h_flex()
                 .gap_2()
-                .child(
-                    Button::new(("exclusions", index))
-                        .small()
-                        .ghost()
-                        .label("排除规则")
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.edit_excludes(index, window, cx)
-                        })),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .child(binding.excludes.clone()),
-                )
+                .child(self.exclusions_button(index, cx))
+                .child(div().flex_1())
                 .child(
                     Button::new(("detach", index))
                         .small()
@@ -394,6 +381,17 @@ impl MainApp {
                         })),
                 ),
         )
+    }
+
+    fn exclusions_button(&self, index: usize, cx: &Context<Self>) -> Button {
+        Button::new(("exclusions", index))
+            .small()
+            .ghost()
+            .icon(IconName::ListFilter)
+            .label("已排除的文件类型")
+            .on_click(cx.listener(move |app, _, window, cx| {
+                app.navigate(Route::Exclusions(index), window, cx)
+            }))
     }
 
     fn confirm_resolution(
@@ -409,7 +407,9 @@ impl MainApp {
             let Some(export) = self.workspace.conflict_export(index, &key) else {
                 return;
             };
+            #[cfg(not(feature = "sandbox"))]
             let dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
+            #[cfg(not(feature = "sandbox"))]
             let dialog = cx.prompt_for_new_path(
                 &dir,
                 std::path::Path::new(&key)
@@ -417,20 +417,24 @@ impl MainApp {
                     .and_then(|n| n.to_str()),
             );
             cx.spawn_in(window, async move |app, cx| {
+                #[cfg(not(feature = "sandbox"))]
                 let Ok(Ok(Some(path))) = dialog.await else {
                     return;
                 };
+                #[cfg(feature = "sandbox")]
+                let path = crate::sandbox::export_path();
+                #[cfg(feature = "sandbox")]
+                let saved = format!("云端文件已另存到 {}", path.display());
+                #[cfg(not(feature = "sandbox"))]
+                let saved = String::from("云端文件已另存，未改变冲突状态");
                 let result = cx
                     .background_executor()
                     .spawn(async move { export.save(&path) })
                     .await;
                 _ = app.update_in(cx, |_, window, cx| {
-                    let message =
-                        result.err().map_or("云端文件已另存，未改变冲突状态", |e| {
-                            e.message()
-                        });
+                    let message = result.err().map_or(saved, |e| e.message().to_owned());
                     window.open_alert_dialog(cx, move |dialog, _, _| {
-                        dialog.centered().title(message)
+                        dialog.centered().title(message.clone())
                     });
                 });
             })
@@ -492,39 +496,6 @@ impl MainApp {
         }
     }
 
-    fn edit_excludes(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(b) = &self.workspace.entries[index].binding else {
-            return;
-        };
-        let id = b.drive_id;
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(b.excludes.clone())
-                .placeholder("*.tmp; target; logs/**")
-        });
-        let owner = cx.weak_entity();
-        let message = std::rc::Rc::new(std::cell::Cell::new(None::<&'static str>));
-        window.open_alert_dialog(cx,move |dialog,_,_|{
-            let owner=owner.clone();
-            let field=input.clone();
-            let error=message.clone();
-            dialog.centered().confirm().title("排除规则")
-                .child("用分号分隔。文件名或目录名匹配所有层级，路径从项目根目录开始。排除项保留两端现有内容，下次同步生效。")
-                .child(Input::new(&input).aria_label("排除规则"))
-                .when_some(message.get(),|dialog,text|dialog.child(text))
-                .on_ok(move |_,window,cx|{
-                    let text=field.read(cx).value().trim().to_owned();
-                    let result=owner.update(cx,|app,cx|{
-                        let Some(index) = app.workspace.binding_index(id) else { return Ok(()) };
-                        let saved=app.workspace.set_excludes(index,text);
-                        cx.notify();saved
-                    });
-                    if let Ok(Err(e))=result{
-                        error.set(Some(e.message()));window.refresh();false
-                    }else{true}
-                })
-        });
-    }
     fn confirm_detach(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let owner = cx.weak_entity();
         let entry = &self.workspace.entries[index];
@@ -539,7 +510,12 @@ impl MainApp {
             entry.kind.label(),
             entry.name
         );
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", feature = "sandbox"))]
+        let note = format!(
+            "将从隔离工作区移除「{}」，模拟存储和测试目录会在退出后清空。",
+            entry.name
+        );
+        #[cfg(all(target_os = "macos", not(feature = "sandbox")))]
         let note = format!(
             "将从 Finder 移除「{}」。云端文件保留，已同步的本地缓存将移除，系统会保留尚未上传的更改。",
             entry.name
@@ -584,7 +560,7 @@ impl MainApp {
                         }
                     }
                     let route = app.route.after_removal(index, kind);
-                    if matches!(route, Route::EntryDetail(_)) {
+                    if matches!(route, Route::EntryDetail(_) | Route::Exclusions(_)) {
                         app.route = route;
                     } else {
                         app.navigate(route, window, cx);

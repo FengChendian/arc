@@ -71,7 +71,11 @@ impl MainApp {
                             .flex_1()
                             .text_xl()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Arc"),
+                            .child(if cfg!(feature = "sandbox") {
+                                "Arc · 隔离测试"
+                            } else {
+                                "Arc"
+                            }),
                     )
             })
             .when(self.collapsed, |row| row.justify_center())

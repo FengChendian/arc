@@ -13,6 +13,7 @@ mod conflict;
 mod drive;
 #[cfg(windows)]
 use drive::Root;
+mod exclusions;
 mod listing;
 mod oss_upload;
 mod protocol;

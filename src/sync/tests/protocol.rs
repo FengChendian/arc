@@ -377,8 +377,7 @@ fn two_ntfs_drives_detect_and_resolve_conflict() {
     let pa = a.path().join("part.txt");
     let pb = b.path().join("part.txt");
     fs::write(&pa, "start").unwrap();
-    let mut left =
-        Binding::prepare_filtered(&s, "docs", a.path(), &[], String::new(), Origin::Local).unwrap();
+    let mut left = Binding::prepare_from(&s, "docs", a.path(), &[], Origin::Local).unwrap();
     left.sync(&s);
     assert_eq!(left.error, None);
     let mut right = Binding::prepare(&s, "docs", b.path(), &[]).unwrap();

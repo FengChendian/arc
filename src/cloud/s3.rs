@@ -14,6 +14,13 @@ fn virtual_host(endpoint: &str) -> bool {
 }
 
 pub fn operator(storage: &Storage) -> opendal::Result<Operator> {
+    #[cfg(feature = "sandbox")]
+    if !crate::sandbox::is_mock(storage) {
+        return Err(opendal::Error::new(
+            ErrorKind::ConfigInvalid,
+            "仅限沙盒模拟存储",
+        ));
+    }
     let mut builder = S3::default()
         .endpoint(&storage.endpoint)
         .bucket(&storage.bucket)
@@ -22,11 +29,22 @@ pub fn operator(storage: &Storage) -> opendal::Result<Operator> {
         .secret_access_key(&storage.access_key_secret)
         .disable_config_load()
         .disable_ec2_metadata();
+    // disable_config_load alone leaves the container credential chain enabled.
+    #[cfg(feature = "sandbox")]
+    {
+        builder = builder.credential_provider(reqsign::aws::StaticCredentialProvider::new(
+            &storage.access_key_id,
+            &storage.access_key_secret,
+        ));
+    }
     if virtual_host(&storage.endpoint) {
         builder = builder.enable_virtual_host_style();
     }
-    Ok(Operator::new(builder)?
-        .layer(opendal::layers::TimeoutLayer::default().with_io_timeout(Duration::from_secs(45))))
+    let op = Operator::new(builder)?
+        .layer(opendal::layers::TimeoutLayer::default().with_io_timeout(Duration::from_secs(45)));
+    #[cfg(feature = "sandbox")]
+    let op = crate::sandbox::mock_operator(op, &storage.bucket);
+    Ok(op)
 }
 
 async fn list_one(storage: &Storage) -> opendal::Result<()> {
@@ -60,7 +78,7 @@ pub fn probe(storage: &Storage) -> ConnectionStatus {
     ConnectionStatus::Failed(reason.into())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "sandbox")))]
 mod tests {
     use super::*;
     use std::{

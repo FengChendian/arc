@@ -48,57 +48,18 @@ pub(super) fn is_link(meta: &fs::Metadata) -> bool {
     meta.is_symlink()
 }
 
-pub(super) struct Rules(Vec<glob::Pattern>);
-impl Rules {
-    pub fn parse(text: &str) -> Result<Self> {
-        let mut patterns = Vec::new();
-        for value in text
-            .split([';', '；', '\n'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let pattern = value.trim_end_matches('/');
-            if pattern.is_empty()
-                || pattern.starts_with('/')
-                || pattern.contains('\\')
-                || pattern.split('/').any(|p| p == "..")
-            {
-                return Err("排除规则须使用相对路径和正斜杠".into());
-            }
-            patterns.push(glob::Pattern::new(pattern).map_err(|_| "排除规则格式错误")?);
-        }
-        Ok(Self(patterns))
-    }
-    pub fn excludes(&self, key: &str) -> bool {
-        let mut path = key.trim_end_matches('/');
-        let opts = glob::MatchOptions {
-            case_sensitive: !cfg!(windows),
-            require_literal_separator: true,
-            require_literal_leading_dot: false,
-        };
-        loop {
-            if self.0.iter().any(|p| {
-                p.matches_with(path, opts)
-                    || (!p.as_str().contains('/')
-                        && p.matches_with(path.rsplit('/').next().unwrap(), opts))
-            }) {
-                return true;
-            }
-            let Some((parent, _)) = path.rsplit_once('/') else {
-                return false;
-            };
-            path = parent;
-        }
-    }
-}
+mod rules;
+pub use rules::ExclusionReport;
+pub(super) use rules::{Rules, is_ignore, rule_file};
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "sandbox")))]
 pub fn local_files(base: &Path) -> Result<BTreeSet<String>> {
-    walk(base, |_| Ok(false), &Rules(Vec::new()), &Default::default()).map(|t| t.files)
+    walk(base, |_| Ok(false), None, &Default::default()).map(|t| t.files)
 }
 
 #[derive(Default)]
 pub(super) struct Tree {
+    pub rules: Rules,
     pub files: BTreeSet<String>,
     pub dirs: BTreeSet<String>,
     pub empty: BTreeSet<String>,
@@ -106,12 +67,28 @@ pub(super) struct Tree {
 pub(super) fn walk(
     base: &Path,
     allow_placeholder: impl Fn(&Path) -> Result<bool>,
-    rules: &Rules,
+    repo: Option<uuid::Uuid>,
     control: &super::job::Control,
 ) -> Result<Tree> {
+    scan(base, allow_placeholder, repo, control, None)
+}
+
+// Sync skips excluded subtrees. The report counts their file names without
+// opening the files or applying any more rules inside those directories.
+fn scan(
+    base: &Path,
+    allow_placeholder: impl Fn(&Path) -> Result<bool>,
+    repo: Option<uuid::Uuid>,
+    control: &super::job::Control,
+    mut report: Option<&mut ExclusionReport>,
+) -> Result<Tree> {
     let mut tree = Tree::default();
-    let mut pending = vec![String::new()];
-    while let Some(dir) = pending.pop() {
+    let mut pending = vec![(String::new(), false)];
+    while let Some((dir, inherited)) = pending.pop() {
+        control.check()?;
+        if !inherited {
+            tree.rules.load(base, &dir, repo, report.as_deref_mut())?;
+        }
         let mut empty = true;
         for item in fs::read_dir(base.join(&dir)).map_err(|_| LOCAL)? {
             control.check()?;
@@ -119,36 +96,50 @@ pub(super) fn walk(
             let item = item.map_err(|_| LOCAL)?;
             let name = item.file_name().into_string().map_err(|_| UNSAFE)?;
             let key = format!("{dir}{name}");
-            if !super::snapshot::reserved(&key) && rules.excludes(&key) {
+            if report.is_some() && is_ignore(&name) {
                 continue;
             }
             let meta = fs::symlink_metadata(item.path()).map_err(|_| LOCAL)?;
-            if !valid_component(&name) || (is_link(&meta) && !allow_placeholder(&item.path())?) {
-                return Err(UNSAFE);
-            }
             if dir.is_empty() && super::snapshot::reserved(&name) {
                 if !meta.is_dir() || is_link(&meta) {
                     return Err(UNSAFE);
                 }
                 continue;
             }
+            let excluded = inherited || tree.rules.matches(&key, meta.is_dir());
+            if let Some(report) = report.as_deref_mut() {
+                if is_link(&meta) && !allow_placeholder(&item.path()).unwrap_or(false) {
+                    report.skipped += 1;
+                } else if meta.is_dir() {
+                    pending.push((format!("{key}/"), excluded));
+                } else if excluded && meta.is_file() {
+                    report.count(&name);
+                }
+                continue;
+            }
+            if excluded {
+                continue;
+            }
+            if !valid_component(&name) || (is_link(&meta) && !allow_placeholder(&item.path())?) {
+                return Err(UNSAFE);
+            }
             if meta.is_dir() {
                 tree.dirs.insert(format!("{key}/"));
-                pending.push(format!("{key}/"));
+                pending.push((format!("{key}/"), false));
             } else if meta.is_file() {
                 tree.files.insert(key);
             } else {
                 return Err(UNSAFE);
             }
         }
-        if empty && !dir.is_empty() {
+        if report.is_none() && empty && !dir.is_empty() {
             tree.empty.insert(dir);
         }
     }
     Ok(tree)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "sandbox")))]
 pub fn hash(path: &Path) -> Result<String> {
     super::job::Control::default().digest(path)
 }

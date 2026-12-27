@@ -1,5 +1,6 @@
 mod components;
 mod create;
+mod exclusions;
 mod files;
 mod home;
 mod navigator;
@@ -36,6 +37,7 @@ pub struct MainApp {
     search: Entity<InputState>,
     interval_editor: Option<(usize, Entity<InputState>)>,
     filter: FileFilter,
+    exclusions: Option<Entity<exclusions::Exclusions>>,
 }
 
 impl MainApp {
@@ -64,6 +66,7 @@ impl MainApp {
             search,
             interval_editor: None,
             filter: FileFilter::All,
+            exclusions: None,
         }
     }
 
@@ -73,6 +76,13 @@ impl MainApp {
         }
 
         self.route = route;
+        self.exclusions = match route {
+            Route::Exclusions(index) => self.workspace.entries[index]
+                .binding
+                .as_ref()
+                .map(|binding| cx.new(|cx| exclusions::Exclusions::new(binding, cx))),
+            _ => None,
+        };
         self.interval_editor = None;
         self.home_scroll.set_offset(Point::default());
         self.filter = FileFilter::All;
@@ -141,6 +151,7 @@ impl MainApp {
                     ))
                 }
             }
+            Route::Exclusions(_) => body.children(self.exclusions.clone()),
             Route::Tasks => {
                 let mut bindings = self.workspace.bindings().collect::<Vec<_>>();
                 bindings.sort_by_key(|(_, b)| (b.progress.is_none(), b.error.is_none()));

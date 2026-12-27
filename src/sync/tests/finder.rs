@@ -26,6 +26,123 @@ fn call(b: &mut Binding, s: &Storage, value: Value) -> Result<Value> {
 }
 
 #[test]
+fn finder_reloads_shared_rules_before_publishing_changes() {
+    let (s, bucket) = protocol::seeded(&[
+        (".ignore", "*.tmp\n.ignore\n"),
+        ("sub/.ignore", "!keep.tmp\n"),
+        ("sub/keep.tmp", "keep"),
+        ("sub/drop.TMP", "private"),
+        ("readme.txt", "visible"),
+    ]);
+    let (tmp, mut first) = mount(&s);
+    let (_peer, mut second) = mount(&s);
+    let list = |b: &mut Binding| call(b, &s, json!({"op":"list","id":"working"})).unwrap();
+    let names = |v: &Value| {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let before = list(&mut first);
+    assert_eq!(
+        names(&before),
+        [".ignore", "readme.txt", "sub", ".ignore", "keep.tmp"]
+    );
+    let report = ExclusionReport::scan(&second.local, second.drive_id, second.repo_id()).unwrap();
+    assert_eq!(report.types[".tmp"], 1);
+    assert_eq!(report.sources["sub/.ignore"], ["!keep.tmp"]);
+    let path = tmp.path().join("rules");
+    fs::write(&path, "*.txt\n").unwrap();
+    let rule = &before["items"][0];
+    let edit = json!({"op":"modify","id":rule["id"],"version":rule["version"],
+        "parent":"root","name":".ignore","path":path});
+    call(&mut first, &s, edit).unwrap();
+    bucket.lock().unwrap().requests.clear();
+    let after = list(&mut second);
+    assert_eq!(
+        names(&after),
+        [".ignore", "sub", ".ignore", "drop.TMP", "keep.tmp"]
+    );
+    let state = bucket.lock().unwrap();
+    assert_eq!(state.objects["docs/readme.txt"], b"visible");
+    assert!(
+        state
+            .requests
+            .iter()
+            .all(|r| !r.starts_with("GET /shared/docs/sub/drop.TMP ")
+                && !r.starts_with("GET /shared/docs/readme.txt ")
+                && !r.starts_with("DELETE "))
+    );
+    drop(state);
+    let create = json!({"op":"create","parent":"root","name":"blocked.txt","path":path});
+    assert!(call(&mut second, &s, create).is_err());
+    assert!(
+        !bucket
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key("docs/blocked.txt")
+    );
+}
+
+#[test]
+fn finder_keeps_staged_edits_private_until_peer_removes_rule() {
+    let (s, bucket) = protocol::seeded(&[("a.log", "original"), ("keep", "other")]);
+    let (left, mut first) = mount(&s);
+    let (right, mut second) = mount(&s);
+    let opened = call(&mut first, &s, json!({"op":"list","id":"root"})).unwrap();
+    let file = &opened["items"][0];
+    let path = right.path().join("rules");
+    fs::write(&path, "*.log\n").unwrap();
+    let create = json!({"op":"create","parent":"root","name":".ignore","path":path});
+    let added = call(&mut second, &s, create).unwrap();
+    let rule = &added["item"];
+
+    // The first device still has an editor open against the old catalog.
+    let edit = left.path().join("edit");
+    fs::write(&edit, "private").unwrap();
+    let save = json!({"op":"modify","id":file["id"],"version":file["version"],
+        "parent":"root","name":"a.log","path":edit});
+    assert!(call(&mut first, &s, save).is_err());
+    assert_eq!(bucket.lock().unwrap().objects["docs/a.log"], b"original");
+    assert_eq!(fs::read(first.staged("a.log")).unwrap(), b"private");
+    assert!(first.tracks["a.log"].excluded);
+
+    let delete = json!({"op":"delete","id":rule["id"],"version":rule["version"]});
+    call(&mut second, &s, delete).unwrap();
+    first.sync(&s);
+    assert_eq!(first.error, None);
+    assert!(!first.tracks["a.log"].excluded);
+    assert_eq!(bucket.lock().unwrap().objects["docs/a.log"], b"private");
+    assert!(!first.staged("a.log").exists());
+}
+
+#[test]
+fn finder_restores_missing_rule_cache_and_rejects_invalid_edits() {
+    let (s, bucket) = protocol::seeded(&[(".ignore", "*.log"), ("secret.log", "private")]);
+    let (tmp, mut b) = mount(&s);
+    let dir = b.history_dir().unwrap();
+    let t = b.tracks.get_mut(".ignore").unwrap();
+    t.rule_text = None;
+    t.save(&dir).unwrap();
+    b.sync(&s);
+    assert_eq!(b.error, None);
+    assert_eq!(b.tracks[".ignore"].rule_text.as_deref(), Some("*.log"));
+    let list = call(&mut b, &s, json!({"op":"list","id":"root"})).unwrap();
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    let rule = &list["items"][0];
+    let path = tmp.path().join("bad");
+    fs::write(&path, "[").unwrap();
+    let edit = json!({"op":"modify","id":rule["id"],"version":rule["version"],
+        "parent":"root","name":".ignore","path":path});
+    assert!(call(&mut b, &s, edit).is_err());
+    assert_eq!(bucket.lock().unwrap().objects["docs/.ignore"], b"*.log");
+    assert!(!b.staged(".ignore").exists());
+}
+
+#[test]
 fn finder_eviction_and_changes_never_read_or_delete_bodies() {
     let (s, bucket) = protocol::seeded(&[("dir/a", "abc")]);
     let (tmp, mut b) = mount(&s);

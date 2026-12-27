@@ -4,6 +4,17 @@ use super::*;
 use history::{BAD, Content, Intent, Log, Plan, Step, Track};
 use remote::Objects;
 
+// Conflict copies must avoid both occupied and excluded paths in this run.
+struct SyncPaths {
+    keys: BTreeSet<String>,
+    rules: local::Rules,
+}
+
+pub(super) enum Pass {
+    Complete,
+    Rescan,
+}
+
 pub(super) struct Work {
     pub(super) key: String,
     pub(super) log: Log,
@@ -16,7 +27,7 @@ impl Binding {
     #[cfg(windows)]
     pub(super) fn capture_tree(
         &mut self,
-        scope: Option<BTreeSet<String>>,
+        scope: Option<local::Tree>,
         current: &mut Option<String>,
     ) -> Result<local::Tree> {
         if self.local.canonicalize().map_err(|_| LOCAL)? != self.local
@@ -25,15 +36,10 @@ impl Binding {
             return Err(UNSAFE);
         }
         let dir = self.history_dir()?;
-        let rules = local::Rules::parse(&self.excludes)?;
         let partial = scope.is_some();
-        let tree = if let Some(files) = scope {
-            local::Tree {
-                files,
-                ..Default::default()
-            }
-        } else {
-            local::walk(&self.local, drive::placeholder, &rules, &self.control)?
+        let tree = match scope {
+            Some(tree) => tree,
+            None => local::walk(&self.local, drive::placeholder, self.repo, &self.control)?,
         };
         let mut keys = tree.files.clone();
         if !partial {
@@ -42,12 +48,16 @@ impl Binding {
         }
         for key in keys {
             self.control.check()?;
+            // An unreadable placeholder isn't an instruction to exclude data.
+            if !tree.rules.deferred.is_empty() && !local::rule_file(&key) {
+                continue;
+            }
             *current = Some(key.clone());
             let t = self
                 .tracks
                 .entry(key.clone())
                 .or_insert_with(|| Track::new(&key));
-            if rules.excludes(&key) {
+            if tree.rules.excludes(&key) {
                 if !t.excluded {
                     t.excluded = true;
                     t.save(&dir)?
@@ -111,9 +121,14 @@ impl Binding {
         let repo = self.repo.ok_or(BAD)?;
         let key = t.key.clone();
         let full = format!("{}{key}", self.prefix);
+        #[cfg(target_os = "macos")]
+        let needs_rule = |t: &Track| t.needs_rule();
+        #[cfg(not(target_os = "macos"))]
+        let needs_rule = |_: &Track| false;
         // Clean paths need neither a log GET nor a replay of their graph.
         // A cached but unapplied cloud observation is not an accepted base.
         if let (Some(base), Some(stat)) = (&t.base, stat)
+            && !needs_rule(t)
             && t.seen_rev == Some(base.step.rev)
             && t.seen_tag.as_ref() == Some(&stat.version.0)
             && t.seen.len() as u64 == stat.version.1
@@ -190,6 +205,12 @@ impl Binding {
             return Err(BAD);
         }
         let plan = log.graph.decide(t)?;
+        // Recovery can advance the base without bringing the rule bytes with it.
+        let plan = if plan == Plan::Idle && needs_rule(t) {
+            Plan::Pull
+        } else {
+            plan
+        };
         if matches!(plan, Plan::Pull | Plan::Idle) {
             // A pull only needs its head, not a second copy of every ancestor.
             log.graph = history::Graph {
@@ -206,15 +227,46 @@ impl Binding {
         })
     }
 
+    // A local save can be the first event after a peer changed its rules.
+    // Check only the relevant journals before taking the fast upload path.
+    async fn rules_changed(&self, op: &Session, files: &BTreeSet<String>) -> Result<bool> {
+        let mut checked = BTreeSet::new();
+        for file in files {
+            for end in std::iter::once(0).chain(file.match_indices('/').map(|(i, _)| i + 1)) {
+                let dir = &file[..end];
+                if !checked.insert(dir) {
+                    continue;
+                }
+                self.control.check()?;
+                let key = format!("{dir}.ignore");
+                let stat = op.object(&history::journal_key(&self.prefix, &key)).await?;
+                let track = self.tracks.get(&key);
+                if stat.as_ref().map(|o| &o.version.0) != track.and_then(|t| t.seen_tag.as_ref())
+                    || track.is_some_and(|t| {
+                        t.excluded
+                            || t.applying.is_some()
+                            || t.conflict.is_some()
+                            || t.blocked.is_some()
+                            || !t.pending.is_empty()
+                            || t.seen_rev != t.base.as_ref().map(|h| h.step.rev)
+                    })
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) async fn transfer(
         &mut self,
         op: &Session,
-        tree: local::Tree,
+        mut tree: local::Tree,
         current: &mut Option<String>,
         recycle: &impl Fn(&Path) -> Result<()>,
         report: &mut impl FnMut(usize, usize, &str),
         changed: &mut bool,
-    ) -> Result<()> {
+    ) -> Result<Pass> {
         let control = self.control.clone();
         let partial = control.is_partial();
         let dir = self.history_dir()?;
@@ -224,8 +276,13 @@ impl Binding {
             cache: &cache,
             control: &control,
         };
-        let rules = local::Rules::parse(&self.excludes)?;
+        let rules = std::mem::take(&mut tree.rules);
+        #[cfg(target_os = "macos")]
+        let mut exclusions = ExclusionReport::default();
         let (mut objects, logs) = if partial {
+            if self.rules_changed(op, &tree.files).await? {
+                return Ok(Pass::Rescan);
+            }
             let mut objects = Objects::new();
             let mut logs = Objects::new();
             for k in &tree.files {
@@ -241,13 +298,15 @@ impl Binding {
         } else {
             // Initial indexing is repo-wide, even if this device excludes paths.
             // Excluded entries are never materialized on disk.
-            let all = local::Rules::parse("")?;
             op.inventory(
                 &self.prefix,
-                if self.initializing_from_cloud() {
-                    &all
-                } else {
-                    &rules
+                |key| {
+                    let excluded = rules.excludes(key);
+                    #[cfg(target_os = "macos")]
+                    if excluded && !key.ends_with('/') && !local::rule_file(key) {
+                        exclusions.count(key);
+                    }
+                    excluded && !self.initializing_from_cloud()
                 },
                 &control,
             )
@@ -302,7 +361,18 @@ impl Binding {
         let mut works = Vec::new();
         let mut failure = None;
         let mut log_keys = BTreeSet::new();
-        for key in &keys {
+        // A pulled rule can hide any of its descendants. Reconcile the
+        // shallowest changed rules first, then recapture under their contents.
+        // Initial indexing still needs a journal for every existing object.
+        let mut order: Vec<_> = keys.iter().filter(|k| local::rule_file(k)).collect();
+        order.sort_by_key(|k| k.matches('/').count());
+        let ordinary = keys.iter().filter(|k| !local::rule_file(k));
+        let mut rule_depth = None;
+        for key in order.into_iter().chain(ordinary) {
+            let rule = local::rule_file(key);
+            if !indexing && rule_depth.is_some_and(|d| !rule || key.matches('/').count() > d) {
+                break;
+            }
             control.check()?;
             *current = Some(key.clone());
             let p = history::journal_key(&self.prefix, key);
@@ -315,7 +385,24 @@ impl Binding {
                 .await;
             self.tracks.insert(key.clone(), t);
             match result {
-                Ok(work) => works.push(work),
+                Ok(work) => {
+                    if rule
+                        && (matches!(work.plan, Plan::Pull | Plan::Conflict)
+                            || self.tracks[key].applying.is_some())
+                    {
+                        let depth = key.matches('/').count();
+                        if rule_depth.is_none() {
+                            rule_depth = Some(depth);
+                            works.clear();
+                        }
+                        if rule_depth == Some(depth) {
+                            works.push(work);
+                        }
+                    } else if rule_depth.is_none() {
+                        works.push(work);
+                    }
+                }
+                Err(e) if rule => return Err(e),
                 Err(e @ (history::WAIT | history::UNCERTAIN | history::RETRY)) => {
                     failure.get_or_insert((key.clone(), e));
                 }
@@ -328,6 +415,12 @@ impl Binding {
                 return Err(e);
             }
             history::ready(op, self).await?;
+        }
+        if rule_depth.is_none()
+            && let Some((dir, error)) = rules.deferred.first_key_value()
+        {
+            *current = Some(format!("{dir}.ignore"));
+            return Err(*error);
         }
         if partial
             && works.iter().any(|w| {
@@ -342,6 +435,7 @@ impl Binding {
             return Err(history::RETRY);
         }
         if !partial {
+            *current = None;
             self.review_deletes(&works, &files, &objects, changed)?
         }
         // A destination must be durable before source deletion, children before parents.
@@ -362,8 +456,8 @@ impl Binding {
                 if deleting(a) {
                     b.key.cmp(&a.key)
                 } else {
-                    (a.plan == Plan::Conflict)
-                        .cmp(&(b.plan == Plan::Conflict))
+                    (!local::rule_file(&a.key), a.plan == Plan::Conflict)
+                        .cmp(&(!local::rule_file(&b.key), b.plan == Plan::Conflict))
                         .then_with(|| a.key.cmp(&b.key))
                 }
             })
@@ -388,6 +482,7 @@ impl Binding {
                     .collect(),
             )
         }
+        let paths = SyncPaths { keys, rules };
         let total = works.len();
         let conflict = works
             .iter()
@@ -409,7 +504,7 @@ impl Binding {
             }
             let mut t = self.tracks.remove(&key).ok_or(BAD)?;
             let result = self
-                .execute(&io, &dir, &mut t, &mut w, &keys, recycle)
+                .execute(&io, &dir, &mut t, &mut w, &paths, recycle)
                 .await;
             if let Some(v) = t.base.as_ref().and_then(|h| h.live()) {
                 if self.versions.get(&key) != Some(&v) {
@@ -431,10 +526,15 @@ impl Binding {
         if conflict {
             return Err(CONFLICT);
         }
+        if rule_depth.is_some() {
+            return Ok(Pass::Rescan);
+        }
         #[cfg(windows)]
-        self.publish_directories(&keys, partial);
+        self.publish_directories(&paths.keys, partial);
+        #[cfg(target_os = "macos")]
+        self.save_exclusions(exclusions)?;
         *changed |= std::mem::take(&mut self.initializing);
-        Ok(())
+        Ok(Pass::Complete)
     }
 
     async fn execute(
@@ -443,7 +543,7 @@ impl Binding {
         dir: &Path,
         t: &mut Track,
         w: &mut Work,
-        keys: &BTreeSet<String>,
+        paths: &SyncPaths,
         recycle: &impl Fn(&Path) -> Result<()>,
     ) -> Result<()> {
         #[cfg(target_os = "macos")]
@@ -466,7 +566,10 @@ impl Binding {
         }
         let mut copy = None;
         if w.choice == Some(Choice::Both) {
-            copy = Some(self.save_conflict_copy(io, dir, t, keys).await?)
+            copy = Some(
+                self.save_conflict_copy(io, dir, t, &paths.keys, &paths.rules)
+                    .await?,
+            )
         }
         let h = if matches!(w.plan, Plan::Pull | Plan::Idle) {
             let h = w.log.graph.head.clone().ok_or(BAD)?;
@@ -519,6 +622,8 @@ impl Binding {
             history::publish(io, &object, &path, dir, t, &mut w.log, intent).await?
         };
         let own = t.tip().is_some_and(|s| s.content == h.step.content);
+        #[cfg(target_os = "macos")]
+        t.cache_rule(io, &object, &h).await?;
         t.applying = Some(h.clone());
         t.save(dir)?;
         let applied = drive::apply(self, t, &h, recycle);
@@ -568,6 +673,9 @@ fn path_collision(tree: &local::Tree, objects: &Objects) -> Option<(String, Sync
         {
             let name = &path[..end];
             let kind = (name, end != path.len() || key.ends_with('/'));
+            if kind.1 && local::rule_file(name) {
+                return Some((name.to_owned(), ".ignore 必须是文件，不能是目录".into()));
+            }
             #[cfg(target_os = "macos")]
             let folded = drive::fold(name);
             #[cfg(not(target_os = "macos"))]

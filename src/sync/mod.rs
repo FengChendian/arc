@@ -18,20 +18,29 @@ mod reconcile;
 mod remote;
 mod scheduler;
 mod snapshot;
-#[cfg(all(test, windows))]
+// These protocol fixtures use their own TCP endpoints and temporary roots.
+#[cfg(all(test, not(feature = "sandbox"), windows))]
 mod tests;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, not(feature = "sandbox"), target_os = "macos"))]
 #[path = "tests/finder.rs"]
 mod tests;
 mod transfer;
 
 pub use binding::{Binding, Origin};
+#[cfg(all(windows, feature = "sandbox"))]
+pub(crate) use drive::{check_sandbox_file, unregister, validate_sandbox_parent};
 pub use error::SyncError;
 pub use history::Choice;
 pub use job::{SyncJob, SyncProgress, progress_channel};
+pub use local::ExclusionReport;
 pub use progress::{Status, SyncFile};
 pub use remote::directories;
 pub use scheduler::{AUTO_SYNC_POLL_INTERVAL, SyncSchedule};
+
+#[cfg(all(windows, feature = "sandbox"))]
+pub(crate) fn sandbox_placeholder(path: &Path) -> Result<bool> {
+    drive::placeholder(path)
+}
 
 use crate::{
     cloud::{self, Storage},
@@ -39,7 +48,7 @@ use crate::{
 };
 use error::*;
 use futures_lite::StreamExt;
-#[cfg(all(test, windows))]
+#[cfg(all(test, windows, not(feature = "sandbox")))]
 use local::{hash, local_files};
 use local::{modified, valid_component};
 use opendal::{ErrorKind, Operator};

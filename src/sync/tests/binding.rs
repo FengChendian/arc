@@ -1,7 +1,7 @@
 use super::*;
 
 fn upload(storage: &Storage, path: &Path) -> Result<Binding> {
-    Binding::prepare_filtered(storage, "docs", path, &[], "*.tmp".into(), Origin::Local)
+    Binding::prepare_from(storage, "docs", path, &[], Origin::Local)
 }
 
 #[test]
@@ -74,6 +74,7 @@ fn upload_rejects_all_children_even_after_a_marker_or_on_another_page() {
 fn local_start_uploads_files_and_empty_folders_then_accepts_cloud_updates() {
     let dir = Root::new();
     fs::write(dir.path().join("a"), "x").unwrap();
+    fs::write(dir.path().join(".ignore"), "*.tmp\n").unwrap();
     fs::write(dir.path().join("skip.tmp"), "private").unwrap();
     fs::create_dir(dir.path().join("empty")).unwrap();
     let (storage, bucket) = serve();
@@ -81,7 +82,7 @@ fn local_start_uploads_files_and_empty_folders_then_accepts_cloud_updates() {
     b.sync(&storage);
     assert_eq!(b.error, None);
     assert!(!b.initializing);
-    assert_eq!(b.versions.len(), 2);
+    assert_eq!(b.versions.len(), 3);
     let (peer, mut p) = join(&storage);
     fs::write(peer.path().join("cloud"), "remote").unwrap();
     p.sync(&storage);
@@ -184,7 +185,7 @@ fn unsafe_or_unrelated_keys_never_reach_disk() {
         let result = run(&storage, async |op| {
             op.objects(
                 &binding.prefix,
-                &local::Rules::parse("")?,
+                &local::Rules::default(),
                 &Default::default(),
             )
             .await
@@ -201,9 +202,8 @@ fn unsafe_or_unrelated_keys_never_reach_disk() {
 fn empty_directory_markers_and_exclusions_round_trip() {
     let dir = Root::new();
     let (s, bucket) = seeded(&[("sub/empty/", "")]);
-    let mut b = Binding::prepare(&s, "docs", dir.path(), &[])
-        .unwrap()
-        .with_excludes("*.tmp;build".into());
+    fs::write(dir.path().join(".ignore"), "*.tmp\nbuild/\n").unwrap();
+    let mut b = Binding::prepare(&s, "docs", dir.path(), &[]).unwrap();
     b.sync(&s);
     assert_eq!(b.error, None);
     assert!(dir.path().join("sub/empty").is_dir());
@@ -222,5 +222,5 @@ fn empty_directory_markers_and_exclusions_round_trip() {
     assert_eq!(b.error, None);
     assert!(!dir.path().join("new").exists());
     assert!(dir.path().join("build/input").is_file());
-    assert!(Binding::validate_excludes("[").is_err());
+    assert!(bucket.lock().unwrap().objects.contains_key("docs/.ignore"));
 }

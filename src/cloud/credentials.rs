@@ -42,7 +42,39 @@ pub fn restore(storage: &mut Storage) -> Result<()> {
 
 pub use platform::delete;
 
-#[cfg(windows)]
+#[cfg(feature = "sandbox")]
+mod platform {
+    use super::*;
+    use std::{
+        collections::HashMap,
+        sync::{LazyLock, Mutex},
+    };
+
+    static KEYS: LazyLock<Mutex<HashMap<Uuid, Zeroizing<Vec<u8>>>>> =
+        LazyLock::new(Default::default);
+
+    pub fn write(id: Uuid, blob: &mut [u8]) -> Result<()> {
+        KEYS.lock()
+            .unwrap()
+            .insert(id, Zeroizing::new(blob.to_vec()));
+        Ok(())
+    }
+
+    pub fn read(id: Uuid) -> Result<Zeroizing<Vec<u8>>> {
+        KEYS.lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .ok_or("隔离测试凭据不存在")
+    }
+
+    pub fn delete(id: Uuid) -> Result<()> {
+        KEYS.lock().unwrap().remove(&id);
+        Ok(())
+    }
+}
+
+#[cfg(all(windows, not(feature = "sandbox")))]
 mod platform {
     use super::*;
     use windows_sys::Win32::{
@@ -110,10 +142,10 @@ mod platform {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(feature = "sandbox")))]
 use crate::apple::credentials as platform;
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", feature = "sandbox")))]
 mod platform {
     use super::*;
     const UNSUPPORTED: &str = "当前系统尚未支持凭据管理器";

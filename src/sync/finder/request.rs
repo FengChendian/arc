@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::{Value, json};
+#[cfg(not(feature = "sandbox"))]
 use std::ffi::{CStr, CString, c_char};
 
 pub(super) const MISSING: SyncError = SyncError::Message("找不到 Finder 项目");
@@ -23,6 +24,7 @@ pub(in crate::sync) struct Request {
     pub recursive: bool,
 }
 
+#[cfg(not(feature = "sandbox"))]
 fn dispatch(r: Request) -> Result<Value> {
     use crate::workspace::Entry;
     let path = crate::apple::workspace().map_err(|_| LOCAL)?;
@@ -161,7 +163,7 @@ impl Binding {
             if key.ends_with('/') && !r.recursive && keys.iter().any(|k| k != &key) {
                 return Err(DRIVE_BUSY);
             }
-            let rules = local::Rules::parse(&self.excludes)?;
+            let rules = self.finder_rules(None)?;
             if keys.iter().any(|k| rules.excludes(k)) {
                 return Err(UNSAFE);
             }
@@ -187,8 +189,9 @@ impl Binding {
             return Err(UNSAFE);
         }
         let dest = format!("{parent}{}{}", r.name, if r.folder { "/" } else { "" });
-        let rules = local::Rules::parse(&self.excludes)?;
+        let rules = self.finder_rules(None)?;
         if snapshot::reserved(&dest)
+            || (r.folder && local::is_ignore(&r.name))
             || rules.excludes(&dest)
             || self.prefix.len() + dest.len() > 1024
         {
@@ -304,6 +307,10 @@ impl Binding {
         let mut temp = tempfile::NamedTempFile::new_in(&self.local).map_err(|_| LOCAL)?;
         let mut file = fs::File::open(source).map_err(|_| LOCAL)?;
         let size = std::io::copy(&mut file, &mut temp).map_err(|_| LOCAL)?;
+        if local::rule_file(key) {
+            let text = fs::read_to_string(temp.path()).map_err(|_| UNSAFE)?;
+            local::Rules::default().parse("", &text, None)?;
+        }
         temp.as_file().sync_all().map_err(|_| LOCAL)?;
         let sha256 = self.control.digest(temp.path())?;
         temp.persist(&path).map_err(|_| LOCAL)?;
@@ -312,6 +319,7 @@ impl Binding {
 }
 
 // Caller owns the returned C string and releases it exactly once via arc_free.
+#[cfg(not(feature = "sandbox"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arc_request(input: *const c_char) -> *mut c_char {
     let result = std::panic::catch_unwind(|| {
@@ -336,6 +344,7 @@ pub unsafe extern "C" fn arc_request(input: *const c_char) -> *mut c_char {
     });
     CString::new(value.to_string()).unwrap().into_raw()
 }
+#[cfg(not(feature = "sandbox"))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arc_free(out: *mut c_char) {
     if !out.is_null() {

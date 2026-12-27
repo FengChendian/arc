@@ -166,7 +166,10 @@ impl SyncJob {
         self.binding.sync_scope(
             &self.storage,
             matches!(self.check, Check::Local),
+            #[cfg(not(feature = "sandbox"))]
             |path| trash::delete(path).map_err(|_| RECYCLE),
+            #[cfg(feature = "sandbox")]
+            |path| crate::sandbox::recycle(path).map_err(|_| RECYCLE),
             report,
         );
         self.binding
@@ -353,6 +356,43 @@ impl Binding {
         self.error = Some(message.to_owned());
     }
 
+    // Both the desktop and Finder must finish every rule rescan under sync.lock.
+    pub(super) fn sync_locked(
+        &mut self,
+        storage: &Storage,
+        scope: Option<super::local::Tree>,
+        current: &mut Option<String>,
+        recycle: &impl Fn(&Path) -> Result<()>,
+        report: &mut impl FnMut(usize, usize, &str),
+    ) -> Result<()> {
+        let mut changed = false;
+        let partial = scope.is_some();
+        self.control.partial.store(partial, Ordering::Release);
+        if scope.as_ref().is_some_and(|tree| tree.files.is_empty()) {
+            return Ok(());
+        }
+        let mut tree = self.capture_tree(scope, current)?;
+        let result = run(storage, async |op| {
+            loop {
+                match self
+                    .transfer(&op, tree, current, recycle, report, &mut changed)
+                    .await?
+                {
+                    super::reconcile::Pass::Complete => return Ok(()),
+                    super::reconcile::Pass::Rescan => {
+                        self.control.partial.store(false, Ordering::Release);
+                        tree = self.capture_tree(None, current)?;
+                    }
+                }
+            }
+        });
+        // Preserve partial results on failure, but avoid rewriting idle snapshots.
+        if changed {
+            self.save_snapshot()?;
+        }
+        result
+    }
+
     pub(super) fn sync_scope(
         &mut self,
         storage: &Storage,
@@ -365,7 +405,6 @@ impl Binding {
         self.paused = false;
         self.pending.clear();
         let mut current = None;
-        let mut changed = false;
         let mut partial = false;
         let result = self.load_snapshot().and_then(|_guard| {
             #[cfg(target_os = "macos")]
@@ -386,7 +425,7 @@ impl Binding {
                     .changes(&self.local)?;
                 if local_only && !self.initializing && self.review_message().is_none() {
                     if let Some(events) = events {
-                        self.changed_files(events, &super::local::Rules::parse(&self.excludes)?)?
+                        self.changed_files(events)?
                     } else {
                         None
                     }
@@ -395,21 +434,9 @@ impl Binding {
                 }
             };
             #[cfg(not(windows))]
-            let scope: Option<std::collections::BTreeSet<String>> = None;
-            partial = scope.is_some();
-            self.control.partial.store(partial, Ordering::Release);
-            if scope.as_ref().is_some_and(|keys| keys.is_empty()) {
-                return Ok(());
-            }
-            let tree = self.capture_tree(scope, &mut current)?;
-            let result = run(storage, async |op| {
-                self.transfer(&op, tree, &mut current, &recycle, &mut report, &mut changed)
-                    .await
-            });
-            // Preserve partial results on failure, but avoid rewriting idle snapshots.
-            if changed {
-                self.save_snapshot()?;
-            }
+            let scope: Option<super::local::Tree> = None;
+            let result = self.sync_locked(storage, scope, &mut current, &recycle, &mut report);
+            partial = self.control.is_partial();
             #[cfg(target_os = "macos")]
             if result.is_ok() || result == Err(SyncError::Conflict) {
                 self.update_catalog()?;

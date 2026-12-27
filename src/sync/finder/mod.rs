@@ -7,6 +7,7 @@ use history::{Content, Head, Track};
 
 mod catalog;
 pub(super) mod request;
+mod rules;
 use catalog::Catalog;
 
 pub(super) fn fold(key: &str) -> String {
@@ -15,6 +16,7 @@ pub(super) fn fold(key: &str) -> String {
         .into_owned()
 }
 
+#[cfg(not(feature = "sandbox"))]
 fn roots() -> Result<PathBuf> {
     let path = crate::apple::workspace()
         .map_err(|_| LOCAL)?
@@ -31,7 +33,7 @@ pub(super) fn id_for_root(path: &Path) -> Result<Uuid> {
         .and_then(|n| n.to_str())
         .and_then(|s| s.parse::<Uuid>().ok())
         .ok_or(UNSAFE)?;
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "sandbox")))]
     if roots()?.join(id.to_string()) != path {
         return Err(UNSAFE);
     }
@@ -39,11 +41,11 @@ pub(super) fn id_for_root(path: &Path) -> Result<Uuid> {
 }
 
 impl Binding {
+    #[cfg(not(feature = "sandbox"))]
     pub fn prepare_finder(
         storage: &Storage,
         directory: &str,
         reserved: &[PathBuf],
-        excludes: String,
         source: Origin,
     ) -> Result<Self> {
         let root = roots()?.join(Uuid::new_v4().to_string());
@@ -55,7 +57,7 @@ impl Binding {
             .filter(|p| p.parent() == root.parent())
             .cloned()
             .collect();
-        let result = Self::prepare_filtered(storage, directory, &root, &active, excludes, source);
+        let result = Self::prepare_from(storage, directory, &root, &active, source);
         if result.is_err() {
             let _ = fs::remove_dir(root);
         }
@@ -79,7 +81,7 @@ impl Binding {
         )
     }
     pub(super) fn signal_domain(&self) -> Result<()> {
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "sandbox")))]
         crate::apple::domain(self.drive_id, &self.domain_name(), false)?;
         Ok(())
     }
@@ -95,26 +97,32 @@ impl Binding {
         }) {
             return Err("同步盘仍有未提交的更改，请完成同步后再解绑".into());
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "sandbox")))]
         crate::apple::domain(self.drive_id, &self.domain_name(), true)?;
         Ok(())
     }
 
     pub(super) fn capture_tree(
         &mut self,
-        _: Option<BTreeSet<String>>,
+        _: Option<local::Tree>,
         _: &mut Option<String>,
     ) -> Result<local::Tree> {
         self.check_root()?;
         if !self.prefix.strip_suffix('/').is_some_and(valid_component) {
             return Err(UNSAFE);
         }
-        let rules = local::Rules::parse(&self.excludes)?;
-        let mut tree = local::Tree::default();
-        for (key, t) in &self.tracks {
-            if rules.excludes(key) {
-                if !t.pending.is_empty() {
-                    return Err("请先同步待上传的文件，再设置排除规则".into());
+        let mut tree = local::Tree {
+            rules: self.finder_rules(None)?,
+            ..Default::default()
+        };
+        let dir = self.history_dir()?;
+        for (key, t) in &mut self.tracks {
+            self.control.check()?;
+            if tree.rules.excludes(key) {
+                // Freeze any staged edit until a later rule includes it again.
+                if !t.excluded && tree.rules.deferred.is_empty() {
+                    t.excluded = true;
+                    t.save(&dir)?;
                 }
                 continue;
             }
@@ -134,23 +142,13 @@ impl Binding {
 
     // The caller owns sync.lock, including while committing the item index.
     fn refresh(&mut self, storage: &Storage) -> Result<Catalog> {
-        let tree = self.capture_tree(None, &mut None)?;
-        let mut changed = false;
-        let result = run(storage, async |op| {
-            self.transfer(
-                &op,
-                tree,
-                &mut None,
-                &|_| Err(RECYCLE),
-                &mut |_, _, _| {},
-                &mut changed,
-            )
-            .await
-        });
-        if changed {
-            self.save_snapshot()?;
-        }
-        result?;
+        self.sync_locked(
+            storage,
+            None,
+            &mut None,
+            &|_| Err(RECYCLE),
+            &mut |_, _, _| {},
+        )?;
         self.update_catalog()
     }
 }

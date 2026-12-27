@@ -41,8 +41,6 @@ pub struct Binding {
     pub(super) retryable: bool,
     #[serde(skip)]
     pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub excludes: String,
     #[serde(default)]
     pub paused: bool,
     #[serde(skip)]
@@ -104,37 +102,33 @@ impl Workspace {
 }
 
 impl Binding {
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "sandbox")))]
     pub fn prepare(
         storage: &Storage,
         directory: &str,
         local: &Path,
         reserved: &[PathBuf],
     ) -> Result<Self> {
-        Self::prepare_filtered(
-            storage,
-            directory,
-            local,
-            reserved,
-            String::new(),
-            Origin::Cloud,
-        )
+        Self::prepare_from(storage, directory, local, reserved, Origin::Cloud)
     }
-    pub fn prepare_filtered(
+
+    pub fn prepare_from(
         storage: &Storage,
         directory: &str,
         local: &Path,
         reserved: &[PathBuf],
-        excludes: String,
         initial_source: Origin,
     ) -> Result<Self> {
-        let rules = local::Rules::parse(&excludes)?;
         if !valid_component(directory) {
             return Err("请选择或输入有效的一级云端目录名".into());
         }
         if !local.is_absolute() {
             return Err("请选择本地目录".into());
         }
+        #[cfg(feature = "sandbox")]
+        let drive_id = crate::sandbox::check_tree(local)?;
+        #[cfg(not(any(feature = "sandbox", target_os = "macos")))]
+        let drive_id = Uuid::new_v4();
         let local = local.canonicalize().map_err(|_| LOCAL)?;
         if local
             .join(snapshot::DIR)
@@ -155,24 +149,32 @@ impl Binding {
         }
         #[cfg(windows)]
         drive::validate_root(&local)?;
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", not(feature = "sandbox")))]
         let drive_id = drive::id_for_root(&local)?;
         match initial_source {
             Origin::Cloud => {
+                local::Rules::default().load(&local, "", None, None)?;
                 for item in fs::read_dir(&local).map_err(|_| LOCAL)? {
                     let item = item.map_err(|_| LOCAL)?;
                     let meta = fs::symlink_metadata(item.path()).map_err(|_| LOCAL)?;
-                    if !snapshot::reserved(&item.file_name().to_string_lossy())
+                    let name = item.file_name();
+                    if local::is_ignore(&name.to_string_lossy())
+                        && meta.is_file()
+                        && !local::is_link(&meta)
+                    {
+                        continue;
+                    }
+                    if !snapshot::reserved(&name.to_string_lossy())
                         || !meta.is_dir()
                         || local::is_link(&meta)
                     {
-                        return Err("从云端同步到本地需要本机 NTFS 空文件夹".into());
+                        return Err("从云端同步到本地需要本机 NTFS 空文件夹（可含 .ignore）".into());
                     }
                 }
             }
             Origin::Local => {
                 // Validate the source before creating a folder in the bucket.
-                local::walk(&local, |_| Ok(false), &rules, &Default::default())?;
+                local::walk(&local, |_| Ok(false), None, &Default::default())?;
             }
         }
         let storage_id = storage.id().ok_or("请先保存云端存储凭据")?;
@@ -181,9 +183,6 @@ impl Binding {
             op.prepare_directory(&prefix, initial_source).await
         })?;
         Ok(Self {
-            #[cfg(not(target_os = "macos"))]
-            drive_id: Uuid::new_v4(),
-            #[cfg(target_os = "macos")]
             drive_id,
             #[cfg(windows)]
             connection: None,
@@ -199,7 +198,6 @@ impl Binding {
             last_attempt: None,
             retryable: false,
             failures: 0,
-            excludes,
             paused: false,
             control: Default::default(),
             pending: Default::default(),
@@ -212,6 +210,10 @@ impl Binding {
             detach: false,
             error: None,
         })
+    }
+
+    pub fn repo_id(&self) -> Option<Uuid> {
+        self.repo
     }
 
     pub(super) fn initializing_from_cloud(&self) -> bool {
@@ -232,7 +234,7 @@ impl Binding {
         let mut rows: BTreeMap<_, _> = self
             .versions
             .iter()
-            .filter(|(k, _)| !k.ends_with('/'))
+            .filter(|(k, _)| !k.ends_with('/') && !self.tracks.get(*k).is_some_and(|t| t.excluded))
             .map(|(k, v)| (k.clone(), (v.size, Status::Done)))
             .collect();
         rows.extend(self.pending.clone());
@@ -257,17 +259,6 @@ impl Binding {
             Status::Done
         }
     }
-}
-
-impl Binding {
-    pub fn validate_excludes(text: &str) -> Result<()> {
-        local::Rules::parse(text).map(|_| ())
-    }
-    #[cfg(test)]
-    pub fn with_excludes(mut self, text: String) -> Self {
-        self.excludes = text;
-        self
-    }
 
     pub(super) fn disconnect(&mut self) -> Result<()> {
         #[cfg(windows)]
@@ -279,26 +270,6 @@ impl Binding {
         }
         #[cfg(target_os = "macos")]
         self.remove_domain()?;
-        Ok(())
-    }
-}
-impl Workspace {
-    pub fn set_excludes(&mut self, index: usize, text: String) -> Result<()> {
-        Binding::validate_excludes(&text)?;
-        let b = self
-            .entries
-            .get_mut(index)
-            .and_then(|e| e.binding.as_mut())
-            .ok_or(LOCAL)?;
-        if b.progress.is_some() {
-            return Err(DRIVE_BUSY);
-        }
-        let old = std::mem::replace(&mut b.excludes, text);
-        b.approved = None;
-        if self.save().is_err() {
-            self.entries[index].binding.as_mut().unwrap().excludes = old;
-            return Err("无法保存排除规则".into());
-        }
         Ok(())
     }
 }

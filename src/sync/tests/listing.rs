@@ -89,7 +89,7 @@ fn unsupported_conditional_put_is_not_a_network_outage() {
     ]);
     assert_eq!(directories(&storage).unwrap(), ["other"]);
     let err = run(&storage, async |op| {
-        op.objects("docs/", &local::Rules::parse("")?, &Default::default())
+        op.objects("docs/", &local::Rules::default(), &Default::default())
             .await?;
         op.create_marker("docs/").await
     })
@@ -110,7 +110,7 @@ fn marker_creation_does_not_overwrite_an_object_created_after_listing() {
         ),
     ]);
     let result = run(&s, async |op| {
-        op.objects("docs/", &local::Rules::parse("")?, &Default::default())
+        op.objects("docs/", &local::Rules::default(), &Default::default())
             .await?;
         op.create_marker("docs/").await
     });
@@ -167,7 +167,7 @@ fn escaped_prefix_and_continuation_round_trip() {
     ]);
     let b = Binding::prepare(&s, "笔记 & 资料", dir.path(), &[]).unwrap();
     let objects = run(&s, async |op| {
-        op.objects(&b.prefix, &local::Rules::parse("")?, &Default::default())
+        op.objects(&b.prefix, &local::Rules::default(), &Default::default())
             .await
     })
     .unwrap();

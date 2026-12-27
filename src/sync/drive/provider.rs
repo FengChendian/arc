@@ -62,7 +62,7 @@ impl Drop for Connection {
     }
 }
 
-fn registered_filter(path: &Path, id: Uuid) -> Result<bool> {
+pub(super) fn registered_filter(path: &Path, id: Uuid) -> Result<bool> {
     use windows_sys::Win32::Foundation::{
         ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT, ERROR_NOT_A_CLOUD_SYNC_ROOT,
     };
@@ -102,6 +102,10 @@ fn registered_filter(path: &Path, id: Uuid) -> Result<bool> {
 }
 
 pub(super) fn ensure_filter(path: &Path, id: Uuid) -> Result<()> {
+    #[cfg(feature = "sandbox")]
+    if crate::sandbox::check_tree(path)? != id {
+        return Err(UNSAFE);
+    }
     if !registered_filter(path, id)? {
         let root = wide(path);
         let identity = id.as_bytes();
@@ -127,6 +131,8 @@ pub(super) fn ensure_filter(path: &Path, id: Uuid) -> Result<()> {
             InSync: CF_INSYNC_POLICY_TRACK_FILE_LAST_WRITE_TIME,
             ..Default::default()
         };
+        #[cfg(feature = "sandbox")]
+        crate::sandbox::record_registration(path, id)?;
         check(
             unsafe {
                 CfRegisterSyncRoot(
@@ -403,21 +409,25 @@ fn transfer(op: &CF_OPERATION_INFO, offset: i64, length: i64, data: Option<&[u8]
 impl Binding {
     pub(in crate::sync) fn release_drive(&mut self) -> Result<()> {
         self.connection.take();
-        // Windows keeps fully hydrated files and drops online-only placeholders.
-        // Reverting individual files first would request their contents.
-        if !registered_filter(&self.local, self.drive_id)? {
-            return Ok(());
-        }
-        // Manager::Unregister also removes the underlying cloud filter.
-        if shell::visible(&self.local)
-            && shell::unregister(&self.local, self.drive_id)
-                .map_err(|_| "无法注销资源管理器同步目录，请关闭占用的文件后重试")?
-        {
-            return Ok(());
-        }
-        check(
-            unsafe { CfUnregisterSyncRoot(wide(&self.local).as_ptr()) },
-            "无法注销同步盘，请关闭占用的文件后重试".into(),
-        )
+        unregister(&self.local, self.drive_id)
     }
+}
+
+pub(crate) fn unregister(path: &Path, id: Uuid) -> Result<()> {
+    // Windows keeps fully hydrated files and drops online-only placeholders.
+    // Reverting individual files first would request their contents.
+    if !registered_filter(path, id)? {
+        return Ok(());
+    }
+    // Manager::Unregister also removes the underlying cloud filter.
+    if shell::visible(path)
+        && shell::unregister(path, id)
+            .map_err(|_| "无法注销资源管理器同步目录，请关闭占用的文件后重试")?
+    {
+        return Ok(());
+    }
+    check(
+        unsafe { CfUnregisterSyncRoot(wide(path).as_ptr()) },
+        "无法注销同步盘，请关闭占用的文件后重试".into(),
+    )
 }

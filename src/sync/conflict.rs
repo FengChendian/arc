@@ -19,6 +19,7 @@ impl Binding {
         };
         self.tracks
             .values()
+            .filter(|t| !t.excluded || self.pending.contains_key(&t.key))
             .filter_map(|t| {
                 if let Some(i) = &t.blocked {
                     return Some((
@@ -109,6 +110,7 @@ impl Binding {
         dir: &Path,
         t: &mut Track,
         keys: &BTreeSet<String>,
+        rules: &local::Rules,
     ) -> Result<String> {
         #[cfg(target_os = "macos")]
         let path = self.staged(&t.key);
@@ -118,22 +120,21 @@ impl Binding {
         let digest = conflict.local.content.clone();
         let name = match &conflict.copy {
             Some(name) => name.clone(),
-            None => {
-                let name = drive::conflict_name(&t.key, std::time::SystemTime::now(), |name| {
-                    Ok(keys.iter().any(|k| {
-                        k.eq_ignore_ascii_case(name)
-                            || k.to_lowercase()
-                                .starts_with(&format!("{name}/").to_lowercase())
-                    }) || self.local.join(name).try_exists().map_err(|_| LOCAL)?)
-                })?;
-                if local::Rules::parse(&self.excludes)?.excludes(&name) {
-                    return Err("冲突副本会被排除，请先调整排除规则".into());
-                }
-                conflict.copy = Some(name.clone());
-                t.save(dir)?;
-                name
-            }
+            None => drive::conflict_name(&t.key, std::time::SystemTime::now(), |name| {
+                Ok(keys.iter().any(|k| {
+                    k.eq_ignore_ascii_case(name)
+                        || k.to_lowercase()
+                            .starts_with(&format!("{name}/").to_lowercase())
+                }) || self.local.join(name).try_exists().map_err(|_| LOCAL)?)
+            })?,
         };
+        if rules.excludes(&name) {
+            return Err("冲突副本会被排除，请先调整 .ignore".into());
+        }
+        if conflict.copy.is_none() {
+            conflict.copy = Some(name.clone());
+            t.save(dir)?;
+        }
         if !name.split('/').all(valid_component)
             || snapshot::reserved(&name)
             || Path::new(&name).parent() != Path::new(&t.key).parent()

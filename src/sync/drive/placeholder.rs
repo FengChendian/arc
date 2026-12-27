@@ -116,6 +116,19 @@ pub(in crate::sync) fn placeholder(path: &Path) -> Result<bool> {
     Ok(state(&attributes(path)?)? != 0)
 }
 
+// Check the reparse point itself before opening a rule file for data.
+pub(in crate::sync) fn rule_placeholder(
+    path: &Path,
+    key: &str,
+    repo: Option<Uuid>,
+) -> Result<bool> {
+    let p = inspect(&attributes(path)?)?.ok_or(UNSAFE)?;
+    if Some(p.identity.repo) != repo || !p.identity.key.eq_ignore_ascii_case(key) {
+        return Err(UNSAFE);
+    }
+    Ok(p.clean)
+}
+
 pub(super) struct CloudFile {
     pub(super) identity: Identity,
     pub(super) clean: bool,
@@ -324,7 +337,7 @@ pub(super) fn mark_directory(path: &Path) -> Result<()> {
     check(hr, DRIVE_BUSY)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "sandbox")))]
 pub(super) fn revert_directory(path: &Path) -> Result<()> {
     if directory_status(&attributes(path)?)?.is_some() {
         let dir = directory_handle(path)?;
