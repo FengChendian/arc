@@ -189,9 +189,11 @@ impl Binding {
         }
         let dest = format!("{parent}{}{}", r.name, if r.folder { "/" } else { "" });
         let rules = self.finder_rules(None)?;
+        if rules.excludes(&dest) {
+            return Err(EXCLUDED);
+        }
         if snapshot::reserved(&dest)
             || (r.folder && local::is_ignore(&r.name))
-            || rules.excludes(&dest)
             || self.prefix.len() + dest.len() > 1024
         {
             return Err(UNSAFE);
@@ -217,11 +219,14 @@ impl Binding {
                 return Err(UNSAFE);
             }
             let keys = self.checked_subtree(&storage, src, Some(&dest), &rules)?;
-            if keys.iter().any(|key| {
+            for key in &keys {
                 let new = format!("{dest}{}", &key[src.len()..]);
-                rules.excludes(&new) || self.prefix.len() + new.len() > 1024
-            }) {
-                return Err(UNSAFE);
+                if rules.excludes(&new) {
+                    return Err(EXCLUDED);
+                }
+                if self.prefix.len() + new.len() > 1024 {
+                    return Err(UNSAFE);
+                }
             }
             // Copy every destination before queuing any source deletion.
             // The shared transfer planner publishes writes before tombstones.

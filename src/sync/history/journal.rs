@@ -217,7 +217,95 @@ pub(in crate::sync) struct Log {
     pub graph: Graph,
     pub path: String,
     pub repo: Uuid,
+    pub other_kind_active: bool,
+    pub other_key: Option<String>,
 }
+
+fn active(graph: &Graph) -> bool {
+    graph.pending.is_some()
+        || graph
+            .head
+            .as_ref()
+            .is_some_and(|h| !h.step.content.deleted())
+}
+
+// "item" and "item/" deliberately share a CAS/append position. Preserve the
+// existing journal and validate each kind's ancestry separately. A new kind
+// must never take over while the other has a live head or unfinished write.
+fn replay(raw: &str, repo: Uuid, key: &str) -> Result<(Graph, Graph)> {
+    let mut graph = Graph::default();
+    let mut other = Graph::default();
+    for line in raw.lines() {
+        let row: Row = serde_json::from_str(line).map_err(|_| BAD)?;
+        if row.repo != repo {
+            return Err(BAD);
+        }
+        if row.key == key {
+            if active(&other) {
+                return Err(BAD);
+            }
+            graph.apply(key, row.event)?;
+        } else if row.key.trim_end_matches('/') == key.trim_end_matches('/')
+            && row.key.ends_with('/') != key.ends_with('/')
+            && !row.key.ends_with("//")
+        {
+            if active(&graph) {
+                return Err(BAD);
+            }
+            other.apply(&row.key, row.event)?;
+        } else {
+            return Err(BAD);
+        }
+    }
+    Ok((graph, other))
+}
+
+#[test]
+fn journal_kind_switch_requires_a_committed_tombstone() {
+    let repo = Uuid::new_v4();
+    let device = Uuid::new_v4();
+    let prepare = |key: &str, content| {
+        let intent = Intent {
+            op: Uuid::new_v4(),
+            device,
+            base: None,
+            before: None,
+            copy: None,
+            steps: vec![Step::new(content, vec![], device)],
+        };
+        let commit = Event::Commit {
+            op: intent.op,
+            rev: intent.steps[0].rev,
+            etag: Some("v".into()),
+        };
+        let encode = |event| {
+            line(&Row {
+                repo,
+                key: key.into(),
+                event,
+            })
+            .unwrap()
+        };
+        (encode(Event::Prepare { intent }), encode(commit))
+    };
+    let (dir, commit) = prepare("item/", Content::Dir);
+    let (file, _) = prepare(
+        "item",
+        Content::File {
+            size: 1,
+            sha256: "a".repeat(64),
+        },
+    );
+    for raw in [&dir, &format!("{dir}{commit}")] {
+        assert!(active(&replay(raw, repo, "item").unwrap().1));
+        for key in ["item", "item/"] {
+            assert_eq!(replay(&format!("{raw}{file}"), repo, key).unwrap_err(), BAD);
+        }
+    }
+    assert_eq!(replay(&dir, repo, "other").unwrap_err(), BAD);
+    assert_eq!(replay(&dir, Uuid::new_v4(), "item").unwrap_err(), BAD);
+}
+
 pub(in crate::sync) async fn read_log(
     op: &Session,
     prefix: &str,
@@ -250,14 +338,13 @@ pub(in crate::sync) async fn read_log(
             }
         }
     };
-    let mut graph = Graph::default();
-    for l in raw.lines() {
-        let row: Row = serde_json::from_str(l).map_err(|_| BAD)?;
-        if row.repo != repo || row.key != t.key {
-            return Err(BAD);
-        }
-        graph.apply(&t.key, row.event)?;
-    }
+    let (graph, other) = replay(&raw, repo, &t.key)?;
+    let other_key = (other.head.is_some() || other.pending.is_some()).then(|| {
+        t.key
+            .strip_suffix('/')
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{}/", t.key))
+    });
     t.seen_rev = if graph.pending.is_none() {
         graph.rev()
     } else {
@@ -265,7 +352,13 @@ pub(in crate::sync) async fn read_log(
     };
     t.seen = raw;
     t.seen_tag = stat.map(|o| o.version.0.clone());
-    Ok(Log { graph, path, repo })
+    Ok(Log {
+        graph,
+        path,
+        repo,
+        other_kind_active: active(&other),
+        other_key,
+    })
 }
 impl Log {
     pub(in crate::sync) async fn index(
@@ -294,6 +387,9 @@ impl Log {
         .await
     }
     pub(super) async fn add(&mut self, op: &Session, t: &mut Track, event: Event) -> Result<()> {
+        if self.other_kind_active {
+            return Err(RETRY);
+        }
         let suffix = line(&Row {
             repo: self.repo,
             key: t.key.clone(),
@@ -319,7 +415,7 @@ pub(in crate::sync) async fn discover(
     repo: Uuid,
 ) -> Result<String> {
     let data = fetch(op, path, &o.version.0, o.version.1, "").await?;
-    let row: Row = serde_json::from_str(data.lines().next().ok_or(BAD)?).map_err(|_| BAD)?;
+    let row: Row = serde_json::from_str(data.lines().next_back().ok_or(BAD)?).map_err(|_| BAD)?;
     Track::new(&row.key).check()?;
     if row.repo != repo || journal_key(prefix, &row.key) != path {
         return Err(BAD);

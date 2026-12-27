@@ -121,10 +121,11 @@ impl Binding {
         let name = match &conflict.copy {
             Some(name) => name.clone(),
             None => drive::conflict_name(&t.key, std::time::SystemTime::now(), |name| {
+                let name_folded = local::fold(name);
+                let prefix = format!("{name_folded}/");
                 Ok(keys.iter().any(|k| {
-                    k.eq_ignore_ascii_case(name)
-                        || k.to_lowercase()
-                            .starts_with(&format!("{name}/").to_lowercase())
+                    let key = local::fold(k);
+                    key == name_folded || key.starts_with(&prefix)
                 }) || self.local.join(name).try_exists().map_err(|_| LOCAL)?)
             })?,
         };

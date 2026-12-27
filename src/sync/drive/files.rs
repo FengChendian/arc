@@ -1,5 +1,69 @@
 use super::*;
 use history::{Content, Head, Track};
+
+impl Binding {
+    // A rename keeps the CFAPI identity, even across a pruned .ignore
+    // boundary. Its original key can still be the only source of bytes.
+    // Inspect metadata only, including on retries after the watch was lost.
+    pub(in crate::sync) fn check_excluded_moves(
+        &self,
+        tree: &local::Tree,
+        current: &mut Option<String>,
+    ) -> Result<()> {
+        if tree.excluded_roots.is_empty() {
+            return Ok(());
+        }
+        // The original name may already have been reused by an editor.
+        // An overwrite would invalidate the moved placeholder just like a delete.
+        let at_risk: BTreeSet<_> = self
+            .tracks
+            .values()
+            .filter(|t| {
+                !t.pending.is_empty()
+                    && !t.key.ends_with('/')
+                    && self.versions.contains_key(&t.key)
+                    && !tree.rules.excludes(&t.key)
+            })
+            .map(|t| &t.key)
+            .collect();
+        if at_risk.is_empty() {
+            return Ok(());
+        }
+        let mut pending: Vec<_> = tree
+            .excluded_roots
+            .iter()
+            .map(|k| self.local.join(k))
+            .collect();
+        while let Some(path) = pending.pop() {
+            self.control.check()?;
+            let meta = fs::symlink_metadata(&path).map_err(|_| DRIVE_BUSY)?;
+            if local::is_link(&meta) {
+                let handle = attributes(&path)?;
+                match state(&handle) {
+                    // Ignore unrelated reparse points without following them.
+                    Err(UNSAFE) | Ok(0) => continue,
+                    Err(e) => return Err(e),
+                    Ok(_) => {}
+                }
+                if meta.is_file()
+                    && let Some(p) = inspect(&handle)?
+                    && Some(p.identity.repo) == self.repo
+                    && at_risk.contains(&p.identity.key)
+                {
+                    *current = Some(p.identity.key);
+                    return Err(SyncError::ExcludedMove);
+                }
+            }
+            if meta.is_dir() {
+                for child in fs::read_dir(&path).map_err(|_| DRIVE_BUSY)? {
+                    pending.push(child.map_err(|_| DRIVE_BUSY)?.path());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 // Deny writes and replacement only while taking/verifying the snapshot.
 // Applications may continue editing the file while S3 receives that snapshot.
 fn stable(path: &Path) -> Result<File> {
@@ -124,6 +188,16 @@ pub(in crate::sync) fn apply(
     let exists = path.try_exists().map_err(|_| LOCAL)?;
     let current = t.tip().map(|s| &s.content);
     let target = &head.step.content;
+    // A tombstone for the previous kind does not own its replacement.
+    if target.deleted()
+        && exists
+        && fs::symlink_metadata(&path)
+            .map_err(|_| DRIVE_BUSY)?
+            .is_dir()
+            != key.ends_with('/')
+    {
+        return Ok(());
+    }
     if key.ends_with('/') {
         if target.deleted() {
             if exists {

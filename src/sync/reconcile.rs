@@ -40,8 +40,8 @@ impl Binding {
             Some(tree) => tree,
             None => local::walk(&self.local, drive::placeholder, self.repo, &self.control)?,
         };
-        self.publish_exclusions(&mut tree)?;
         if partial && tree.files.is_empty() {
+            self.publish_exclusions(&mut tree)?;
             return Ok(tree);
         }
         let dir = self.history_dir()?;
@@ -110,6 +110,10 @@ impl Binding {
             }
         }
         *current = None;
+        if !partial && tree.rules.deferred.is_empty() {
+            self.check_excluded_moves(&tree, current)?;
+        }
+        self.publish_exclusions(&mut tree)?;
         Ok(tree)
     }
 
@@ -149,6 +153,8 @@ impl Binding {
                     graph: Default::default(),
                     path: String::new(),
                     repo,
+                    other_kind_active: false,
+                    other_key: None,
                 },
                 plan: Plan::Idle,
                 choice: None,
@@ -337,9 +343,10 @@ impl Binding {
                 if let Some(o) = op.object(&p).await? {
                     logs.insert(p, o);
                 }
-                if let Some(o) = op.object(&format!("{}{k}", self.prefix)).await? {
-                    objects.insert(k.clone(), o);
-                }
+                let Some(o) = op.object(&format!("{}{k}", self.prefix)).await? else {
+                    return Ok(Pass::Rescan);
+                };
+                objects.insert(k.clone(), o);
             }
             (objects, logs)
         } else {
@@ -359,7 +366,35 @@ impl Binding {
             )
             .await?
         };
-        if let Some((k, e)) = path_collision(&tree, &objects) {
+        // An offline client can miss the deletion between a file and a
+        // directory of the same name. Only its unchanged, tracked entry
+        // can be retired, and only after verifying the committed tombstone.
+        let mut retire = BTreeSet::new();
+        for key in tree.files.iter().chain(&tree.empty) {
+            if objects.contains_key(key) || !self.versions.contains_key(key) {
+                continue;
+            }
+            let replaced = if let Some(file) = key.strip_suffix('/') {
+                objects.contains_key(file)
+            } else {
+                let dir = format!("{key}/");
+                objects
+                    .range(dir.clone()..)
+                    .next()
+                    .is_some_and(|(k, _)| k.starts_with(&dir))
+            };
+            if replaced
+                && self.tracks.get(key).is_some_and(|t| {
+                    t.pending.is_empty()
+                        && t.flight.is_none()
+                        && t.conflict.is_none()
+                        && t.blocked.is_none()
+                })
+            {
+                retire.insert(key.clone());
+            }
+        }
+        if let Some((k, e)) = path_collision(&tree, &objects, &retire) {
             *current = Some(k);
             return Err(e);
         }
@@ -407,15 +442,20 @@ impl Binding {
         }
         let mut works = Vec::new();
         let mut failure = None;
-        let mut log_keys = BTreeSet::new();
+        let mut log_keys = BTreeMap::new();
         // A pulled rule can hide any of its descendants. Reconcile the
         // shallowest changed rules first, then recapture under their contents.
         // Initial indexing still needs a journal for every existing object.
-        let mut order: Vec<_> = keys.iter().filter(|k| local::rule_file(k)).collect();
+        let mut order: Vec<_> = keys
+            .iter()
+            .filter(|k| local::rule_file(k))
+            .cloned()
+            .collect();
         order.sort_by_key(|k| k.matches('/').count());
-        let ordinary = keys.iter().filter(|k| !local::rule_file(k));
+        order.extend(keys.iter().filter(|k| !local::rule_file(k)).cloned());
+        let mut order = std::collections::VecDeque::from(order);
         let mut rule_depth = None;
-        for key in order.into_iter().chain(ordinary) {
+        while let Some(ref key) = order.pop_front() {
             let rule = local::rule_file(key);
             if !indexing && rule_depth.is_some_and(|d| !rule || key.matches('/').count() > d) {
                 break;
@@ -423,7 +463,11 @@ impl Binding {
             control.check()?;
             *current = Some(key.clone());
             let p = history::journal_key(&self.prefix, key);
-            if !log_keys.insert(p.clone()) {
+            let stem = key.trim_end_matches('/');
+            if log_keys
+                .insert(p.clone(), stem.to_owned())
+                .is_some_and(|old| old != stem)
+            {
                 return Err(UNSAFE);
             }
             let mut t = self.tracks.remove(key).unwrap_or_else(|| Track::new(key));
@@ -432,7 +476,16 @@ impl Binding {
                 .await;
             self.tracks.insert(key.clone(), t);
             match result {
-                Ok(work) => {
+                Ok(mut work) => {
+                    // A fresh peer must learn both tombstones, even when
+                    // only the current kind is visible in the object list.
+                    if !partial
+                        && let Some(other) = work.log.other_key.take()
+                        && !rules.excludes(&other)
+                        && keys.insert(other.clone())
+                    {
+                        order.push_back(other);
+                    }
                     if rule
                         && (matches!(work.plan, Plan::Pull | Plan::Conflict)
                             || self.tracks[key].applying.is_some())
@@ -468,6 +521,24 @@ impl Binding {
         {
             *current = Some(format!("{dir}.ignore"));
             return Err(*error);
+        }
+        if !retire.is_empty() && rule_depth.is_none() {
+            // Apply these deletions in a separate pass. Never create a
+            // replacement over an unverified local file or a nonempty folder.
+            works.retain(|w| retire.contains(&w.key));
+            if works.len() != retire.len()
+                || works.iter().any(|w| {
+                    w.plan != Plan::Pull
+                        || !w
+                            .log
+                            .graph
+                            .head
+                            .as_ref()
+                            .is_some_and(|h| h.step.content.deleted())
+                })
+            {
+                return Err(BAD);
+            }
         }
         if partial
             && works.iter().any(|w| {
@@ -573,7 +644,7 @@ impl Binding {
         if conflict {
             return Err(CONFLICT);
         }
-        if rule_depth.is_some() {
+        if rule_depth.is_some() || !retire.is_empty() {
             return Ok(Pass::Rescan);
         }
         #[cfg(windows)]
@@ -709,9 +780,19 @@ fn local_entries(tree: local::Tree, objects: &Objects) -> BTreeSet<String> {
 
 // File/parent collisions and case aliases can materialize as the same NTFS
 // entry. Do not publish the first file before validating the final one.
-fn path_collision(tree: &local::Tree, objects: &Objects) -> Option<(String, SyncError)> {
+fn path_collision(
+    tree: &local::Tree,
+    objects: &Objects,
+    retire: &BTreeSet<String>,
+) -> Option<(String, SyncError)> {
     let mut names = BTreeMap::new();
-    for key in tree.dirs.iter().chain(&tree.files).chain(objects.keys()) {
+    for key in tree
+        .dirs
+        .iter()
+        .chain(&tree.files)
+        .filter(|k| !retire.contains(*k))
+        .chain(objects.keys())
+    {
         let path = key.trim_end_matches('/');
         for end in path
             .match_indices('/')
@@ -723,21 +804,49 @@ fn path_collision(tree: &local::Tree, objects: &Objects) -> Option<(String, Sync
             if kind.1 && local::rule_file(name) {
                 return Some((name.to_owned(), ".ignore 必须是文件，不能是目录".into()));
             }
-            #[cfg(target_os = "macos")]
-            let folded = drive::fold(name);
-            #[cfg(not(target_os = "macos"))]
-            let folded = name.to_lowercase();
+            let folded = local::fold(name);
             if let Some(seen) = names.insert(folded, kind)
                 && seen != kind
             {
                 let reason = if seen.1 != kind.1 {
                     "同一路径同时用作文件和目录，请将其中一项改名后重试"
                 } else {
-                    "路径大小写不一致，请统一两端的文件和目录名称后重试"
+                    "路径大小写或 Unicode 表示不一致，请统一两端的文件和目录名称后重试"
                 };
                 return Some((name.to_owned(), reason.into()));
             }
         }
     }
     None
+}
+
+#[test]
+fn namespace_preflight_checks_ancestors_aliases_and_implicit_directories() {
+    let mut tree = local::Tree::default();
+    tree.files.insert("work/É.txt".into());
+    for peer in [
+        "WORK/other",
+        "work/é.TXT",
+        "work/e\u{301}.txt",
+        "work/É.txt/child",
+        "work",
+    ] {
+        let objects = Objects::from([(
+            peer.into(),
+            remote::Object {
+                version: ("tag".into(), 1),
+            },
+        )]);
+        assert!(
+            path_collision(&tree, &objects, &BTreeSet::new()).is_some(),
+            "{peer}"
+        );
+    }
+    let identical = Objects::from([(
+        "work/É.txt".into(),
+        remote::Object {
+            version: ("v".into(), 1),
+        },
+    )]);
+    assert!(path_collision(&tree, &identical, &BTreeSet::new()).is_none());
 }

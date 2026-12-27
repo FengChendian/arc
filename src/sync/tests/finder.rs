@@ -26,6 +26,83 @@ fn call(b: &mut Binding, s: &Storage, value: Value) -> Result<Value> {
 }
 
 #[test]
+fn finder_rejects_excluded_moves_and_new_peer_aliases_before_staging() {
+    let (s, bucket) = protocol::seeded(&[(".ignore", "*.tmp\n"), ("draft", "only copy")]);
+    let (_first, mut a) = mount(&s);
+    let (second, mut b) = mount(&s);
+    let list = call(&mut a, &s, json!({"op":"list","id":"root"})).unwrap();
+    let src = &list["items"][1];
+    let rename = json!({"op":"modify","id":src["id"],"version":src["version"],
+        "parent":"root","name":"draft.tmp"});
+    assert_eq!(call(&mut a, &s, rename), Err(EXCLUDED));
+    assert_eq!(bucket.lock().unwrap().objects["docs/draft"], b"only copy");
+    assert!(!a.staged("draft.tmp").exists());
+    call(
+        &mut a,
+        &s,
+        json!({"op":"create","parent":"root","name":"É","folder":true}),
+    )
+    .unwrap();
+    let input = second.path().join("edit");
+    fs::write(&input, "local").unwrap();
+    let before = bucket.lock().unwrap().objects.clone();
+    for name in ["É", "é", "e\u{301}"] {
+        let create = json!({"op":"create","name":name,"parent":"root","path":input});
+        assert!(call(&mut b, &s, create).is_err());
+        assert!(!b.staged(name).exists());
+    }
+    assert_eq!(bucket.lock().unwrap().objects, before);
+}
+
+#[test]
+fn finder_reuses_a_name_after_committed_file_and_directory_deletes() {
+    let (s, bucket) = protocol::seeded(&[("item", "first"), ("keep", "unchanged")]);
+    let (tmp, mut a) = mount(&s);
+    let (_other, mut b) = mount(&s);
+    let item = |b: &mut Binding| {
+        call(b, &s, json!({"op":"list","id":"root"})).unwrap()["items"][0].clone()
+    };
+    let delete = |b: &mut Binding, old: &Value| {
+        call(
+            b,
+            &s,
+            json!({"op":"delete","id":old["id"],"version":old["version"]}),
+        )
+        .unwrap();
+    };
+    let file = item(&mut a);
+    delete(&mut a, &file);
+    let folder = call(
+        &mut a,
+        &s,
+        json!({"op":"create","parent":"root","name":"item","folder":true}),
+    )
+    .unwrap();
+    assert_ne!(file["id"], folder["item"]["id"]);
+    assert_eq!(item(&mut b)["folder"], true);
+    delete(&mut a, &folder["item"]);
+    let input = tmp.path().join("new");
+    fs::write(&input, "replacement").unwrap();
+    call(
+        &mut a,
+        &s,
+        json!({"op":"create","parent":"root","name":"item","path":input}),
+    )
+    .unwrap();
+    let replacement = item(&mut b);
+    assert_eq!(replacement["folder"], false);
+    let output = tmp.path().join("fetched");
+    call(
+        &mut b,
+        &s,
+        json!({"op":"fetch","id":replacement["id"],"path":output}),
+    )
+    .unwrap();
+    assert_eq!(fs::read(output).unwrap(), b"replacement");
+    assert_eq!(bucket.lock().unwrap().objects["docs/keep"], b"unchanged");
+}
+
+#[test]
 fn finder_rejects_partial_directory_moves_and_deletes_before_writing() {
     let (s, bucket) = protocol::seeded(&[
         ("tree/.ignore", "*.log\n"),

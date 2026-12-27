@@ -10,11 +10,7 @@ pub(super) mod request;
 mod rules;
 use catalog::Catalog;
 
-pub(super) fn fold(key: &str) -> String {
-    icu_normalizer::ComposingNormalizer::new_nfc()
-        .normalize(&key.to_lowercase())
-        .into_owned()
-}
+pub(super) use local::fold;
 
 #[cfg(not(feature = "sandbox"))]
 fn roots() -> Result<PathBuf> {

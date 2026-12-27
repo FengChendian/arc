@@ -117,6 +117,16 @@ fn disabled_drive_checks_skip_journal_notifications_but_upload_local_saves() {
         w.finish_sync(i, job.run(|_, _, _| {}));
     }
     assert!(bucket.lock().unwrap().requests.is_empty());
+    // Establish the new name with a full namespace check. Subsequent edits
+    // still use the incremental path.
+    fs::write(dir.path().join("saved.txt"), "initial").unwrap();
+    wait_until(|| w.drives_due() == [i]);
+    let result = w.begin_drive_check(i).unwrap().run(|_, _, _| {});
+    assert_eq!(result.error, None);
+    assert_ne!(result.last_attempt, last);
+    let last = result.last_attempt;
+    w.finish_sync(i, result);
+    bucket.lock().unwrap().requests.clear();
     for content in ["saved", "edited"] {
         fs::write(dir.path().join("saved.txt"), content).unwrap();
         wait_until(|| w.drives_due() == [i]);

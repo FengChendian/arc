@@ -112,6 +112,10 @@ impl Binding {
                 };
                 tree.check_exclusion(&key[..i], &meta, excluded);
                 if excluded {
+                    // Never stat a descendant through an unchecked excluded parent.
+                    if structural {
+                        return Ok(None);
+                    }
                     continue 'events;
                 }
                 if local::is_link(&meta) && !placeholder(&parent)? {
@@ -145,6 +149,9 @@ impl Binding {
             let excluded = tree.rules.matches(&key, meta.is_dir());
             tree.check_exclusion(&key, &meta, excluded);
             if excluded {
+                if structural && (meta.is_dir() || local::is_link(&meta)) {
+                    return Ok(None);
+                }
                 continue;
             }
             if meta.is_dir() {

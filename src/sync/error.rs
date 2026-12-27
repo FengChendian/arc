@@ -14,6 +14,8 @@ pub enum SyncError {
     Cancelled,
     InvalidListing,
     ConfirmDeletes,
+    #[cfg(windows)]
+    ExcludedMove,
     Message(&'static str),
 }
 pub(super) use SyncError::{
@@ -44,6 +46,10 @@ impl SyncError {
             Self::Recycle => "无法将本地文件移入系统回收站，已停止同步",
             Self::InvalidListing => "云端目录列表异常，已停止同步",
             Self::ConfirmDeletes => "检测到批量删除或目录清空，请核对清单后确认",
+            #[cfg(windows)]
+            Self::ExcludedMove => {
+                "占位文件已移入排除范围，云端原件已保留。请移回原路径或调整 .ignore 后重试"
+            }
             Self::Paused => "已暂停",
             Self::Cancelled => "已取消本次同步",
             Self::Message(s) => s,

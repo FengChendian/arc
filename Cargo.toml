@@ -1,6 +1,6 @@
 [package]
 name = "arc"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 
 # Build the same Rust protocol for the extension without starting GPUI.
@@ -9,9 +9,6 @@ name = "arc_provider"
 path = "src/provider.rs"
 crate-type = ["cdylib"]
 
-[target.'cfg(target_os = "macos")'.dependencies]
-icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
-
 [features]
 # Run the local UI demo with cargo run --features demo.
 demo = []
@@ -19,6 +16,7 @@ demo = []
 sandbox = []
 
 [dependencies]
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 ignore = "0.4.35"
 http = "1"
 quick-xml = { version = "0.42", features = ["serialize"] }

@@ -6,6 +6,9 @@ use crate::{
 use tempfile::tempdir;
 
 #[cfg(windows)]
+mod drive_safety;
+
+#[cfg(windows)]
 #[test]
 #[ignore = "read-only preflight requires access to Windows Cloud Files"]
 fn windows_preflight_on_fresh_directory() {
@@ -158,6 +161,7 @@ fn supervised_drive_round_trip() {
         }
     }
     shared_rules_across_devices(&base, &mut workspace);
+    drive_safety::run(&base, &storage);
     // The supervisor unregisters the temporary drives after the worker exits.
 }
 

@@ -4,6 +4,13 @@ use std::{collections::BTreeSet, fs, io::Read, path::Path, time::SystemTime};
 
 pub(super) mod commit;
 
+// Both clients must reject names that would collide on either filesystem.
+pub(super) fn fold(key: &str) -> String {
+    icu_normalizer::ComposingNormalizer::new_nfc()
+        .normalize(&key.to_lowercase())
+        .into_owned()
+}
+
 pub fn modified(meta: &fs::Metadata) -> Option<SystemTime> {
     meta.modified()
         .ok()
@@ -65,6 +72,8 @@ pub(super) struct Tree {
     pub empty: BTreeSet<String>,
     #[cfg(windows)]
     pub pin_changes: std::collections::BTreeMap<String, bool>,
+    #[cfg(windows)]
+    pub excluded_roots: Vec<String>,
 }
 pub(super) fn walk(
     base: &Path,
@@ -122,6 +131,10 @@ fn scan(
             #[cfg(windows)]
             tree.check_exclusion(&key, &meta, excluded);
             if excluded {
+                #[cfg(windows)]
+                if meta.is_dir() || is_link(&meta) {
+                    tree.excluded_roots.push(key);
+                }
                 continue;
             }
             if !valid_component(&name) || (is_link(&meta) && !allow_placeholder(&item.path())?) {

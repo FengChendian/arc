@@ -366,6 +366,10 @@ impl Binding {
         report: &mut impl FnMut(usize, usize, &str),
     ) -> Result<()> {
         let mut changed = false;
+        // An exact HEAD cannot rule out a peer's case/Unicode alias or a
+        // directory with the same name. Choose a full scan before hashing
+        // new files so a large first upload isn't captured twice.
+        let scope = scope.filter(|tree| tree.files.iter().all(|k| self.versions.contains_key(k)));
         let partial = scope.is_some();
         self.control.partial.store(partial, Ordering::Release);
         let mut tree = self.capture_tree(scope, current)?;

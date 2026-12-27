@@ -368,6 +368,35 @@ fn concurrent_clients_commit_only_one_body_then_merge_or_tombstone() {
             assert_eq!(last.graph.decide(&peer), Ok(Plan::Pull));
             assert!(last.graph.head.unwrap().step.content.deleted());
             assert!(!bucket.lock().unwrap().objects.contains_key("docs/a"));
+
+            // File and directory share the same physical log on both backends.
+            // An old file reader must only see its tombstone while the
+            // directory is live, even when it reads just the appended suffix.
+            let mut folder = Track::new("a/");
+            let mut folder_log = log(&op, &mut folder, repo).await?;
+            assert!(folder_log.graph.head.is_none());
+            folder.observe(Content::Dir, b);
+            let i = intent(&folder, &folder_log.graph, b);
+            let h = history::publish(&io, "docs/a/", &path, dir, &mut folder, &mut folder_log, i)
+                .await?;
+            folder.accept(h);
+            let archived = log(&op, &mut peer, repo).await?;
+            assert!(archived.other_kind_active);
+            assert!(archived.graph.head.unwrap().step.content.deleted());
+            assert!(bucket.lock().unwrap().objects.contains_key("docs/a/"));
+            folder.observe(Content::Deleted, b);
+            let i = intent(&folder, &folder_log.graph, b);
+            history::publish(&io, "docs/a/", &path, dir, &mut folder, &mut folder_log, i).await?;
+            let mut restored = log(&op, &mut peer, repo).await?;
+            assert!(!restored.other_kind_active);
+            peer.accept(restored.graph.head.clone().unwrap());
+            peer.observe(file("reborn"), b);
+            fs::write(&path, "reborn").unwrap();
+            let i = intent(&peer, &restored.graph, b);
+            history::publish(&io, "docs/a", &path, dir, &mut peer, &mut restored, i).await?;
+            let fresh = log(&op, &mut Track::new("a"), repo).await?;
+            assert_eq!(fresh.graph.head.unwrap().step.content, file("reborn"));
+            assert_eq!(bucket.lock().unwrap().objects["docs/a"], b"reborn");
             Ok(())
         })
         .unwrap();
