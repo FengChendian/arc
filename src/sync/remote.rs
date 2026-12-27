@@ -138,12 +138,12 @@ impl Session {
         rules: &local::Rules,
         control: &job::Control,
     ) -> Result<Objects> {
-        Ok(self.inventory(prefix, rules, control).await?.0)
+        Ok(self.inventory(prefix, Some(rules), control).await?.0)
     }
     pub async fn inventory(
         &self,
         prefix: &str,
-        rules: &local::Rules,
+        rules: Option<&local::Rules>,
         control: &job::Control,
     ) -> Result<(Objects, Objects)> {
         let mut logs = Objects::new();
@@ -166,7 +166,7 @@ impl Session {
                 }
                 continue;
             }
-            if key.is_empty() || snapshot::reserved(key) || rules.excludes(key) {
+            if key.is_empty() || snapshot::reserved(key) || rules.is_some_and(|r| r.excludes(key)) {
                 continue;
             }
             let path = key.strip_suffix('/').unwrap_or(key);

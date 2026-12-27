@@ -3,7 +3,7 @@
 mod files;
 mod placeholder;
 use placeholder::*;
-pub(super) use placeholder::{exclude_checkpoint, placeholder, state};
+pub(super) use placeholder::{exclude_checkpoint, placeholder, rule_placeholder, state};
 mod provider;
 mod shell;
 mod watch;

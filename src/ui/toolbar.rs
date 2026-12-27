@@ -16,21 +16,26 @@ impl MainApp {
 
     pub fn toolbar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let parent = self.workspace.top_level_route(self.route);
+        let parent = match self.route {
+            Route::Exclusions(index) => Route::EntryDetail(index),
+            _ => self.workspace.top_level_route(self.route),
+        };
         let breadcrumb = h_flex()
             .flex_1()
             .min_w_0()
             .gap_2()
             .text_lg()
             .when(parent != self.route, |row| {
-                let label = self.workspace.label(parent);
+                let label = self.title(parent);
                 row.child(
                     base::Button::new("back")
                         .accessibility_label(format!("返回{label}"))
                         .text_color(theme.muted_foreground)
                         .cursor_pointer()
                         .hover(|btn| btn.text_color(theme.foreground))
-                        .child(label)
+                        .min_w_0()
+                        .max_w(px(220.))
+                        .child(div().truncate().child(label))
                         .on_click(
                             cx.listener(move |app, _, window, cx| app.navigate(parent, window, cx)),
                         ),

@@ -38,7 +38,10 @@ impl Pending {
             if snapshot::reserved(&key) {
                 continue;
             }
-            if !key.split('/').all(valid_component) || self.paths.len() >= 4096 {
+            if key.split('/').any(local::is_ignore)
+                || !key.split('/').all(valid_component)
+                || self.paths.len() >= 4096
+            {
                 self.rescan = true;
                 return;
             }
@@ -89,22 +92,32 @@ impl Binding {
     pub(in crate::sync) fn changed_files(
         &self,
         paths: BTreeMap<String, bool>,
-        rules: &local::Rules,
-    ) -> Result<Option<BTreeSet<String>>> {
-        let mut dirty = BTreeSet::new();
-        for (key, structural) in paths {
+    ) -> Result<Option<local::Tree>> {
+        let mut tree = local::Tree::default();
+        tree.rules.load(&self.local, "", self.repo, None)?;
+        if !tree.rules.deferred.is_empty() {
+            return Ok(None);
+        }
+        let mut loaded = BTreeSet::new();
+        'events: for (key, structural) in paths {
             self.control.check()?;
-            if rules.excludes(&key) {
-                continue;
-            }
             let path = self.local.join(&key);
-            let mut parent = self.local.clone();
-            for part in key.split('/').take(key.matches('/').count()) {
-                parent.push(part);
+            for (i, _) in key.match_indices('/') {
+                if tree.rules.matches(&key[..i], true) {
+                    continue 'events;
+                }
+                let dir = &key[..=i];
+                let parent = self.local.join(&key[..i]);
                 match fs::symlink_metadata(&parent) {
                     Ok(meta)
                         if meta.is_dir() && (!local::is_link(&meta) || placeholder(&parent)?) => {}
                     _ => return Ok(None),
+                }
+                if loaded.insert(dir.to_owned()) {
+                    tree.rules.load(&self.local, dir, self.repo, None)?;
+                    if !tree.rules.deferred.is_empty() {
+                        return Ok(None);
+                    }
                 }
             }
             let meta = match fs::symlink_metadata(&path) {
@@ -124,6 +137,9 @@ impl Binding {
                 }
                 Err(_) => return Err(DRIVE_BUSY),
             };
+            if tree.rules.matches(&key, meta.is_dir()) {
+                continue;
+            }
             if meta.is_dir() {
                 if structural || (local::is_link(&meta) && !placeholder(&path)?) {
                     return Ok(None);
@@ -155,9 +171,9 @@ impl Binding {
             if path.canonicalize().as_ref().ok() != Some(&path) {
                 return Ok(None);
             }
-            dirty.insert(key);
+            tree.files.insert(key);
         }
-        Ok(Some(dirty))
+        Ok(Some(tree))
     }
 }
 
@@ -189,6 +205,19 @@ fn event_batch_coalesces_saves_and_preserves_renames() {
         Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)),
     );
     assert!(changes.rescan);
+}
+
+#[test]
+fn changing_an_ignore_file_rescans_existing_siblings() {
+    let root = Path::new(r"C:\sync");
+    for name in [".ignore", r"nested\.IGNORE"] {
+        let mut changes = Pending::default();
+        changes.record(
+            root,
+            Ok(Event::new(EventKind::Modify(ModifyKind::Any)).add_path(root.join(name))),
+        );
+        assert!(changes.rescan);
+    }
 }
 
 #[test]

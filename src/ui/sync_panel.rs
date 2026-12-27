@@ -303,7 +303,9 @@ impl MainApp {
                         .child("暂停保留断点，取消会放弃当前分片任务。已完成的操作会保留。"),
                 );
             }
-            return row;
+            return row
+                .child(div().flex_1())
+                .child(self.exclusions_button(index, cx));
         }
         let mut actions = v_flex().gap_2();
         for (number, (key, description, options)) in binding.issues().into_iter().enumerate() {
@@ -364,23 +366,8 @@ impl MainApp {
         actions.child(
             h_flex()
                 .gap_2()
-                .child(
-                    Button::new(("exclusions", index))
-                        .small()
-                        .ghost()
-                        .label("排除规则")
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.edit_excludes(index, window, cx)
-                        })),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .child(binding.excludes.clone()),
-                )
+                .child(self.exclusions_button(index, cx))
+                .child(div().flex_1())
                 .child(
                     Button::new(("detach", index))
                         .small()
@@ -391,6 +378,17 @@ impl MainApp {
                         })),
                 ),
         )
+    }
+
+    fn exclusions_button(&self, index: usize, cx: &Context<Self>) -> Button {
+        Button::new(("exclusions", index))
+            .small()
+            .ghost()
+            .icon(IconName::ListFilter)
+            .label("已排除的文件类型")
+            .on_click(cx.listener(move |app, _, window, cx| {
+                app.navigate(Route::Exclusions(index), window, cx)
+            }))
     }
 
     fn confirm_resolution(
@@ -495,39 +493,6 @@ impl MainApp {
         }
     }
 
-    fn edit_excludes(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(b) = &self.workspace.entries[index].binding else {
-            return;
-        };
-        let id = b.drive_id;
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(b.excludes.clone())
-                .placeholder("*.tmp; target; logs/**")
-        });
-        let owner = cx.weak_entity();
-        let message = std::rc::Rc::new(std::cell::Cell::new(None::<&'static str>));
-        window.open_alert_dialog(cx,move |dialog,_,_|{
-            let owner=owner.clone();
-            let field=input.clone();
-            let error=message.clone();
-            dialog.centered().confirm().title("排除规则")
-                .child("用分号分隔。文件名或目录名匹配所有层级，路径从项目根目录开始。排除项保留两端现有内容，下次同步生效。")
-                .child(Input::new(&input).aria_label("排除规则"))
-                .when_some(message.get(),|dialog,text|dialog.child(text))
-                .on_ok(move |_,window,cx|{
-                    let text=field.read(cx).value().trim().to_owned();
-                    let result=owner.update(cx,|app,cx|{
-                        let Some(index) = app.workspace.binding_index(id) else { return Ok(()) };
-                        let saved=app.workspace.set_excludes(index,text);
-                        cx.notify();saved
-                    });
-                    if let Ok(Err(e))=result{
-                        error.set(Some(e.message()));window.refresh();false
-                    }else{true}
-                })
-        });
-    }
     fn confirm_detach(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let owner = cx.weak_entity();
         let entry = &self.workspace.entries[index];
@@ -581,7 +546,7 @@ impl MainApp {
                         }
                     }
                     let route = app.route.after_removal(index, kind);
-                    if matches!(route, Route::EntryDetail(_)) {
+                    if matches!(route, Route::EntryDetail(_) | Route::Exclusions(_)) {
                         app.route = route;
                     } else {
                         app.navigate(route, window, cx);

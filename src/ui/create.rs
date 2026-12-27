@@ -71,7 +71,6 @@ struct CreateForm {
     name: Entity<InputState>,
     description: Entity<InputState>,
     local: Entity<InputState>,
-    excludes: Entity<InputState>,
     busy: bool,
     error: Option<&'static str>,
 }
@@ -122,7 +121,6 @@ impl CreateForm {
             } else {
                 "选择或输入本地文件夹路径"
             }),
-            excludes: input("选填，如 *.tmp; target; logs/**"),
             interval: input("1–1440"),
         };
         form.interval.update(cx, |state, cx| {
@@ -231,8 +229,6 @@ impl CreateForm {
             &self.new_folder.read(cx).value(),
             &name,
         )?;
-        let excludes = self.excludes.read(cx).value().trim().to_owned();
-        Binding::validate_excludes(&excludes).map_err(sync::SyncError::message)?;
         workspace.validate_directory(&profile, &directory)?;
         let reserved = workspace.reserved_paths();
         self.error = None;
@@ -240,9 +236,7 @@ impl CreateForm {
         cx.notify();
         window.refresh();
         let task = cx.background_executor().spawn(async move {
-            let binding = Binding::prepare_filtered(
-                &profile, &directory, &local, &reserved, excludes, source,
-            )?;
+            let binding = Binding::prepare_from(&profile, &directory, &local, &reserved, source)?;
             Ok::<_, sync::SyncError>(binding.with_schedule(schedule))
         });
         cx.spawn_in(window, async move |form, cx| {
@@ -383,7 +377,7 @@ impl Render for CreateForm {
         let local_label = if upload {
             "本地源文件夹（本机 NTFS，可包含文件）"
         } else {
-            "同步盘位置（本机 NTFS 空文件夹）"
+            "同步盘位置（本机 NTFS 空文件夹，可含 .ignore）"
         };
         let hint = if cfg!(feature = "sandbox") {
             "仅使用临时目录和内存模拟存储。上传测试目录自带示例文件，下载测试目录为空。退出后数据将清空。"
@@ -521,12 +515,12 @@ impl Render for CreateForm {
                 ),
             )
             .child(
-                field("排除规则（用分号分隔）".into()).child(
-                    Input::new(&self.excludes)
-                        .id("new-excludes")
-                        .aria_label("排除规则")
-                        .disabled(busy),
-                ),
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "目录中的 .ignore 会同步到其他设备。每行一条排除规则，例如 *.tmp 或 build/。",
+                    ),
             )
             .child(
                 h_flex()

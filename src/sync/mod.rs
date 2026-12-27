@@ -25,6 +25,7 @@ pub(crate) use drive::{check_sandbox_file, unregister, validate_sandbox_parent};
 pub use error::SyncError;
 pub use history::Choice;
 pub use job::{SyncJob, SyncProgress, progress_channel};
+pub use local::ExclusionReport;
 pub use progress::{Status, SyncFile};
 pub use remote::directories;
 pub use scheduler::{AUTO_SYNC_POLL_INTERVAL, SyncSchedule};

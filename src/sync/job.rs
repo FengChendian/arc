@@ -375,7 +375,7 @@ impl Binding {
                     .changes(&self.local)?;
                 if local_only && !self.initializing && self.review_message().is_none() {
                     if let Some(events) = events {
-                        self.changed_files(events, &super::local::Rules::parse(&self.excludes)?)?
+                        self.changed_files(events)?
                     } else {
                         None
                     }
@@ -387,13 +387,24 @@ impl Binding {
             let scope = None;
             partial = scope.is_some();
             self.control.partial.store(partial, Ordering::Release);
-            if scope.as_ref().is_some_and(|keys| keys.is_empty()) {
+            if scope.as_ref().is_some_and(|tree| tree.files.is_empty()) {
                 return Ok(());
             }
-            let tree = self.capture_tree(scope, &mut current)?;
+            let mut tree = self.capture_tree(scope, &mut current)?;
             let result = run(storage, async |op| {
-                self.transfer(&op, tree, &mut current, &recycle, &mut report, &mut changed)
-                    .await
+                loop {
+                    match self
+                        .transfer(&op, tree, &mut current, &recycle, &mut report, &mut changed)
+                        .await?
+                    {
+                        super::reconcile::Pass::Complete => return Ok(()),
+                        super::reconcile::Pass::Rescan => {
+                            partial = false;
+                            self.control.partial.store(false, Ordering::Release);
+                            tree = self.capture_tree(None, &mut current)?;
+                        }
+                    }
+                }
             });
             // Preserve partial results on failure, but avoid rewriting idle snapshots.
             if changed {

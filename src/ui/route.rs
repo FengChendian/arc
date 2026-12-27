@@ -8,6 +8,7 @@ use gpui_kit::assets::IconName;
 pub enum Route {
     Home(Kind),
     EntryDetail(usize),
+    Exclusions(usize),
     Tasks,
     History,
     Settings,
@@ -16,7 +17,8 @@ pub enum Route {
 impl Route {
     pub(super) fn after_removal(self, index: usize, kind: Kind) -> Self {
         match self {
-            Self::EntryDetail(i) if i == index => Self::Home(kind),
+            Self::EntryDetail(i) | Self::Exclusions(i) if i == index => Self::Home(kind),
+            Self::Exclusions(i) if i > index => Self::Exclusions(i - 1),
             Self::EntryDetail(i) if i > index => Self::EntryDetail(i - 1),
             _ => self,
         }
@@ -49,7 +51,9 @@ impl Kind {
 impl Workspace {
     pub(super) fn top_level_route(&self, route: Route) -> Route {
         match route {
-            Route::EntryDetail(index) => Route::Home(self.entries[index].kind),
+            Route::EntryDetail(index) | Route::Exclusions(index) => {
+                Route::Home(self.entries[index].kind)
+            }
             _ => route,
         }
     }
@@ -58,6 +62,7 @@ impl Workspace {
         match route {
             Route::Home(kind) => kind.label(),
             Route::EntryDetail(index) => self.entries[index].kind.label(),
+            Route::Exclusions(_) => "已排除的文件类型",
             Route::Tasks => "同步任务",
             Route::History => "历史记录",
             Route::Settings => "设置",
@@ -82,7 +87,7 @@ impl Workspace {
             Route::EntryDetail(index) => {
                 (index, self.entries.get(index..=index).unwrap_or_default())
             }
-            Route::Settings => (0, &[][..]),
+            Route::Exclusions(_) | Route::Settings => (0, &[][..]),
             _ => (0, self.entries.as_slice()),
         };
         entries
@@ -114,6 +119,8 @@ mod tests {
         assert_eq!(remove(Route::EntryDetail(1)), Route::Home(Kind::Project));
         assert_eq!(remove(Route::EntryDetail(2)), Route::EntryDetail(1));
         assert_eq!(remove(Route::EntryDetail(0)), Route::EntryDetail(0));
+        assert_eq!(remove(Route::Exclusions(1)), Route::Home(Kind::Project));
+        assert_eq!(remove(Route::Exclusions(2)), Route::Exclusions(1));
         assert_eq!(remove(Route::Tasks), Route::Tasks);
     }
 
@@ -126,6 +133,9 @@ mod tests {
             let detail = Route::EntryDetail(workspace.entries.len());
             workspace.create(kind, label, "").unwrap();
             assert_eq!(workspace.top_level_route(detail), home);
+            let page = Route::Exclusions(workspace.entries.len() - 1);
+            assert_eq!(workspace.top_level_route(page), home);
+            assert_eq!(workspace.search_hint(page), None);
             assert_eq!(workspace.label(home), label);
             assert_eq!(workspace.label(detail), label);
         }
