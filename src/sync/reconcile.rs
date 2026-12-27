@@ -35,12 +35,16 @@ impl Binding {
         {
             return Err(UNSAFE);
         }
-        let dir = self.history_dir()?;
         let partial = scope.is_some();
-        let tree = match scope {
+        let mut tree = match scope {
             Some(tree) => tree,
             None => local::walk(&self.local, drive::placeholder, self.repo, &self.control)?,
         };
+        self.publish_exclusions(&mut tree)?;
+        if partial && tree.files.is_empty() {
+            return Ok(tree);
+        }
+        let dir = self.history_dir()?;
         let mut keys = tree.files.clone();
         if !partial {
             keys.extend(self.tracks.keys().cloned());

@@ -249,22 +249,16 @@ pub(super) fn exclude_metadata(root: &Path) -> Result<()> {
     if !meta.is_dir() || local::is_link(&meta) {
         return Err(UNSAFE);
     }
-    exclude(
+    set_pin(
         &dir,
+        CF_PIN_STATE_EXCLUDED,
         CF_SET_PIN_FLAG_RECURSE | CF_SET_PIN_FLAG_RECURSE_STOP_ON_ERROR,
     )
 }
 
-fn exclude(file: &File, flags: CF_SET_PIN_FLAGS) -> Result<()> {
+fn set_pin(file: &File, pin: CF_PIN_STATE, flags: CF_SET_PIN_FLAGS) -> Result<()> {
     check(
-        unsafe {
-            CfSetPinState(
-                file.as_raw_handle(),
-                CF_PIN_STATE_EXCLUDED,
-                flags,
-                null_mut(),
-            )
-        },
+        unsafe { CfSetPinState(file.as_raw_handle(), pin, flags, null_mut()) },
         DRIVE_BUSY,
     )
 }
@@ -272,7 +266,63 @@ fn exclude(file: &File, flags: CF_SET_PIN_FLAGS) -> Result<()> {
 // tempfile resets Windows attributes during persist. Restore the exclusion
 // on the exact handle we wrote. A badge failure must not fail a durable save.
 pub(in crate::sync) fn exclude_checkpoint(file: &File) {
-    let _ = exclude(file, CF_SET_PIN_FLAG_NONE);
+    let _ = set_pin(file, CF_PIN_STATE_EXCLUDED, CF_SET_PIN_FLAG_NONE);
+}
+
+fn excluded_pin(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    // Only Excluded has both bits. Preserve ordinary pin preferences.
+    let mask = FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED;
+    meta.file_attributes() & mask == mask
+}
+
+impl local::Tree {
+    pub(in crate::sync) fn check_exclusion(
+        &mut self,
+        key: &str,
+        meta: &fs::Metadata,
+        excluded: bool,
+    ) {
+        // Avoid feeding redundant attribute writes back to the watcher.
+        if excluded_pin(meta) != excluded {
+            self.pin_changes.insert(key.to_owned(), excluded);
+        }
+    }
+}
+
+impl Binding {
+    pub(in crate::sync) fn publish_exclusions(&self, tree: &mut local::Tree) -> Result<()> {
+        if self.connection.is_none() || !tree.rules.deferred.is_empty() {
+            return Ok(());
+        }
+        // Parent first, so re-included children inherit the restored state.
+        for (key, excluded) in std::mem::take(&mut tree.pin_changes) {
+            self.control.check()?;
+            // An unavailable badge must not prevent syncing other files.
+            let _ = update_exclusion(&self.local.join(key), excluded);
+        }
+        Ok(())
+    }
+}
+
+fn update_exclusion(path: &Path, excluded: bool) -> Result<()> {
+    let file = attributes(path)?;
+    state(&file)?; // Never follow links or change unrelated reparse points.
+    let meta = file.metadata().map_err(|_| LOCAL)?;
+    if excluded_pin(&meta) == excluded {
+        return Ok(());
+    }
+    if !excluded {
+        // Descendants may still match more specific rules.
+        return set_pin(&file, CF_PIN_STATE_INHERIT, CF_SET_PIN_FLAG_NONE);
+    }
+    // The scan prunes excluded directories. Let Windows mark their children.
+    let flags = if meta.is_dir() {
+        CF_SET_PIN_FLAG_RECURSE
+    } else {
+        CF_SET_PIN_FLAG_NONE
+    };
+    set_pin(&file, CF_PIN_STATE_EXCLUDED, flags)
 }
 
 // Windows can hide the cloud reparse tag on fully populated directories.

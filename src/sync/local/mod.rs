@@ -63,6 +63,8 @@ pub(super) struct Tree {
     pub files: BTreeSet<String>,
     pub dirs: BTreeSet<String>,
     pub empty: BTreeSet<String>,
+    #[cfg(windows)]
+    pub pin_changes: std::collections::BTreeMap<String, bool>,
 }
 pub(super) fn walk(
     base: &Path,
@@ -117,6 +119,8 @@ fn scan(
                 }
                 continue;
             }
+            #[cfg(windows)]
+            tree.check_exclusion(&key, &meta, excluded);
             if excluded {
                 continue;
             }

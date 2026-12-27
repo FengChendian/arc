@@ -72,6 +72,19 @@ fn local_remote_and_incremental_scans_agree_on_directory_rules() {
     let tree = local::walk(dir, |_| Ok(false), None, &Default::default()).unwrap();
     let expected: BTreeSet<String> = included.iter().copied().map(String::from).collect();
     assert_eq!(tree.files, expected);
+    assert_eq!(
+        tree.pin_changes,
+        [
+            "root.txt",
+            "src/drop.tmp",
+            "src/private.txt",
+            "build",
+            "src/cache"
+        ]
+        .into_iter()
+        .map(|key| (key.to_owned(), true))
+        .collect()
+    );
     assert!(!tree.dirs.contains("src/cache/"));
     assert!(tree.rules.excludes("src/cache/"));
     assert!(tree.rules.excludes("src/cache/remote.txt"));
@@ -93,6 +106,7 @@ fn local_remote_and_incremental_scans_agree_on_directory_rules() {
         .map(|k| (k.to_string(), false))
         .collect();
     let partial = binding.changed_files(events).unwrap().unwrap();
+    assert_eq!(partial.pin_changes, tree.pin_changes);
     assert_eq!(
         partial.files,
         expected

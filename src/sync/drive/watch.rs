@@ -103,16 +103,21 @@ impl Binding {
             self.control.check()?;
             let path = self.local.join(&key);
             for (i, _) in key.match_indices('/') {
-                if tree.rules.matches(&key[..i], true) {
+                let parent = self.local.join(&key[..i]);
+                let excluded = tree.rules.matches(&key[..i], true);
+                let meta = match fs::symlink_metadata(&parent) {
+                    Ok(meta) if meta.is_dir() => meta,
+                    _ if excluded => continue 'events,
+                    _ => return Ok(None),
+                };
+                tree.check_exclusion(&key[..i], &meta, excluded);
+                if excluded {
                     continue 'events;
                 }
-                let dir = &key[..=i];
-                let parent = self.local.join(&key[..i]);
-                match fs::symlink_metadata(&parent) {
-                    Ok(meta)
-                        if meta.is_dir() && (!local::is_link(&meta) || placeholder(&parent)?) => {}
-                    _ => return Ok(None),
+                if local::is_link(&meta) && !placeholder(&parent)? {
+                    return Ok(None);
                 }
+                let dir = &key[..=i];
                 if loaded.insert(dir.to_owned()) {
                     tree.rules.load(&self.local, dir, self.repo, None)?;
                     if !tree.rules.deferred.is_empty() {
@@ -137,7 +142,9 @@ impl Binding {
                 }
                 Err(_) => return Err(DRIVE_BUSY),
             };
-            if tree.rules.matches(&key, meta.is_dir()) {
+            let excluded = tree.rules.matches(&key, meta.is_dir());
+            tree.check_exclusion(&key, &meta, excluded);
+            if excluded {
                 continue;
             }
             if meta.is_dir() {

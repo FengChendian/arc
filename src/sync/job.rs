@@ -368,10 +368,10 @@ impl Binding {
         let mut changed = false;
         let partial = scope.is_some();
         self.control.partial.store(partial, Ordering::Release);
-        if scope.as_ref().is_some_and(|tree| tree.files.is_empty()) {
+        let mut tree = self.capture_tree(scope, current)?;
+        if partial && tree.files.is_empty() {
             return Ok(());
         }
-        let mut tree = self.capture_tree(scope, current)?;
         let result = run(storage, async |op| {
             loop {
                 match self

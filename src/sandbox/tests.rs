@@ -42,6 +42,15 @@ fn supervisor_removes_each_workspace_even_after_worker_failure() {
 }
 
 #[cfg(windows)]
+fn explorer_excluded(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_UNPINNED};
+
+    let mask = FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED;
+    fs::symlink_metadata(path).unwrap().file_attributes() & mask == mask
+}
+
+#[cfg(windows)]
 #[test]
 #[ignore = "requires Windows Cloud Files and temporary NTFS sync roots"]
 fn supervised_drive_round_trip() {
@@ -97,6 +106,7 @@ fn supervised_drive_round_trip() {
         if origin == Origin::Cloud {
             assert!(!folder.join("README.txt").exists());
         } else {
+            assert!(explorer_excluded(&folder.join("本地示例.txt")));
             let op = cloud::operator(&storage).unwrap();
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -136,6 +146,7 @@ fn supervised_drive_round_trip() {
                 b"Arc sandbox\n"
             );
         } else {
+            assert!(!explorer_excluded(&folder.join("本地示例.txt")));
             let op = cloud::operator(&storage).unwrap();
             let bytes = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -178,6 +189,10 @@ fn shared_rules_across_devices(base: &Path, first: &mut Workspace) {
     fs::write(a.join(".IGNORE"), "*.txt\n").unwrap();
     fs::write(a.join("sub/.IgNoRe"), "*.tmp\n").unwrap();
     sync(first, i);
+    assert!(explorer_excluded(&a.join("readme.txt")));
+    assert!(explorer_excluded(&a.join("sub/private.tmp")));
+    assert!(!explorer_excluded(&a.join("sub/.IgNoRe")));
+    assert!(sync::sandbox_placeholder(&a.join("readme.txt")).unwrap());
 
     // Previously uploaded objects are retained remotely but never created
     // on a fresh peer, even when a rule is in a nested directory.
@@ -198,9 +213,26 @@ fn shared_rules_across_devices(base: &Path, first: &mut Workspace) {
         assert_eq!(result.error, None);
         second.finish_sync(j, result);
     }
+    // No upload work in this batch. Explorer still needs the exclusion.
+    let ignored = b.join("local.txt");
+    fs::write(&ignored, "local only").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !explorer_excluded(&ignored) {
+        if let Some(job) = second.begin_drive_check(j) {
+            let result = job.run(|_, _, _| {});
+            assert_eq!(result.error, None);
+            second.finish_sync(j, result);
+        }
+        assert!(std::time::Instant::now() < deadline, "missing exclusion");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    fs::remove_file(ignored).unwrap();
+
     fs::write(a.join(".IGNORE"), "*.log\n").unwrap();
     fs::write(a.join("sub/.IgNoRe"), "*.bak\n").unwrap();
     sync(first, i);
+    assert!(!explorer_excluded(&a.join("readme.txt")));
+    assert!(!explorer_excluded(&a.join("sub/private.tmp")));
     fs::write(b.join("secret.log"), "must stay private").unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
@@ -220,6 +252,23 @@ fn shared_rules_across_devices(base: &Path, first: &mut Workspace) {
     }
     assert_eq!(fs::read(b.join("readme.txt")).unwrap(), b"old");
     assert_eq!(fs::read(b.join("sub/private.tmp")).unwrap(), b"old");
+    assert!(explorer_excluded(&b.join("secret.log")));
+    // Pruning a directory also covers its existing children. When the
+    // parent returns, a narrower rule can keep a child excluded.
+    let cache = a.join("cache");
+    fs::create_dir_all(cache.join("out")).unwrap();
+    fs::write(cache.join("out/keep.txt"), "cache").unwrap();
+    fs::write(cache.join("out/drop.log"), "private").unwrap();
+    fs::write(a.join(".IGNORE"), "cache/\n").unwrap();
+    sync(first, i);
+    assert!(explorer_excluded(&cache));
+    assert!(explorer_excluded(&cache.join("out/keep.txt")));
+    fs::write(a.join(".IGNORE"), "*.log\n").unwrap();
+    sync(first, i);
+    assert!(!explorer_excluded(&cache));
+    assert!(!explorer_excluded(&cache.join("out/keep.txt")));
+    assert!(explorer_excluded(&cache.join("out/drop.log")));
+
     // Concurrent rule edits must not allow ordinary files through before
     // the user resolves the conflict.
     fs::write(a.join(".IGNORE"), "*.dat\n").unwrap();
