@@ -1,13 +1,14 @@
 //! A drive uses the ordinary version journal, but never hashes or opens
 //! clean placeholders for data during a scan.
 mod files;
+pub(super) use super::conflict_name::conflict_name;
 mod placeholder;
 use placeholder::*;
 pub(super) use placeholder::{exclude_checkpoint, placeholder, state};
 mod provider;
 mod shell;
 mod watch;
-pub(super) use files::{apply, capture, conflict_name, identity_applied};
+pub(super) use files::{apply, capture, identity_applied};
 
 use super::*;
 pub(super) use provider::Connection;

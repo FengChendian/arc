@@ -110,7 +110,10 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+use crate::apple::credentials as platform;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod platform {
     use super::*;
     const UNSUPPORTED: &str = "当前系统尚未支持凭据管理器";

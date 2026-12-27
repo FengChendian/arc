@@ -95,6 +95,7 @@ pub(super) fn seeded(items: &[(&str, &str)]) -> (Storage, Store) {
     drop(state);
     (s, b)
 }
+#[cfg(windows)]
 pub(super) fn join(s: &Storage) -> (Root, Binding) {
     let dir = Root::new();
     let mut b = Binding::prepare(s, "docs", dir.path(), &[]).unwrap();
@@ -367,6 +368,7 @@ fn concurrent_clients_commit_only_one_body_then_merge_or_tombstone() {
     }
 }
 #[test]
+#[cfg(windows)]
 #[ignore = "requires Windows Cloud Files on NTFS"]
 fn two_ntfs_drives_detect_and_resolve_conflict() {
     let (s, bucket) = serve();

@@ -1,7 +1,51 @@
 use std::{env, fs, path::PathBuf};
 
+fn build_apple_bridge() {
+    println!("cargo:rerun-if-changed=macos/Platform.swift");
+    println!("cargo:rerun-if-env-changed=ARC_NATIVE_DIR");
+    let out = PathBuf::from(
+        env::var_os("ARC_NATIVE_DIR").unwrap_or_else(|| env::var_os("OUT_DIR").unwrap()),
+    );
+    let status = std::process::Command::new("xcrun")
+        .args([
+            "--sdk",
+            "macosx",
+            "swiftc",
+            "-swift-version",
+            "5",
+            "-target",
+            "arm64-apple-macosx15.0",
+            "-emit-library",
+            "-module-name",
+            "ArcPlatform",
+            "-Xlinker",
+            "-install_name",
+            "-Xlinker",
+            "@rpath/libArcPlatform.dylib",
+            "macos/Platform.swift",
+            "-o",
+        ])
+        .arg(out.join("libArcPlatform.dylib"))
+        .status()
+        .expect("Install Xcode and its command line tools");
+    assert!(
+        status.success(),
+        "Failed to compile the macOS platform bridge"
+    );
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=dylib=ArcPlatform");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");
+    if env::var_os("ARC_NATIVE_DIR").is_none() {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", out.display());
+    }
+    println!("cargo:rustc-link-arg-examples=-Wl,-install_name,@rpath/libarc_provider.dylib");
+}
+
 // Windows MSVC: drop a single- or multi-size icon at assets/icon.ico.
 fn main() {
+    if env::var("TARGET").as_deref() == Ok("aarch64-apple-darwin") {
+        build_apple_bridge();
+    }
     if env::var("TARGET").is_ok_and(|target| target.ends_with("windows-msvc")) {
         const ICON: &str = "assets/icon.ico";
         let ico = match fs::read(ICON) {

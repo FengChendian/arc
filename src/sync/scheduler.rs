@@ -76,6 +76,10 @@ impl Binding {
         if self.last_attempt.is_none() {
             return true;
         }
+        #[cfg(target_os = "macos")]
+        if self.delete_review.is_empty() && self.local.join(".arcsync/provider-event").is_file() {
+            return true;
+        }
         if self.error.is_some() && !self.has_conflicts_only() {
             return self.retryable && self.backoff_elapsed(now);
         }

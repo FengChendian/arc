@@ -145,6 +145,13 @@ impl SyncJob {
         }
         // A restored deletion review must not start writing on launch.
         // Keep the provider available for the user's inspection.
+        #[cfg(target_os = "macos")]
+        if let Check::ConnectOnly(message) = self.check {
+            self.binding.progress = None;
+            self.binding.error = Some(message);
+            self.binding.last_attempt = Some(Instant::now());
+            return self.binding;
+        }
         #[cfg(windows)]
         if let Check::ConnectOnly(message) = self.check {
             let b = &mut self.binding;
@@ -353,12 +360,19 @@ impl Binding {
         recycle: impl Fn(&Path) -> Result<()>,
         mut report: impl FnMut(usize, usize, &str),
     ) {
+        #[cfg(target_os = "macos")]
+        let _ = local_only;
         self.paused = false;
         self.pending.clear();
         let mut current = None;
         let mut changed = false;
         let mut partial = false;
         let result = self.load_snapshot().and_then(|_guard| {
+            #[cfg(target_os = "macos")]
+            {
+                self.check_root()?;
+                let _ = std::fs::remove_file(self.local.join(".arcsync/provider-event"));
+            }
             #[cfg(windows)]
             self.connect_drive(storage, self.drive_id)?;
             self.control.check()?;
@@ -381,7 +395,7 @@ impl Binding {
                 }
             };
             #[cfg(not(windows))]
-            let scope = None;
+            let scope: Option<std::collections::BTreeSet<String>> = None;
             partial = scope.is_some();
             self.control.partial.store(partial, Ordering::Release);
             if scope.as_ref().is_some_and(|keys| keys.is_empty()) {
@@ -396,8 +410,15 @@ impl Binding {
             if changed {
                 self.save_snapshot()?;
             }
+            #[cfg(target_os = "macos")]
+            if result.is_ok() || result == Err(SyncError::Conflict) {
+                self.update_catalog()?;
+            }
             result
         });
+        // Adding a domain can start an extension process. Release sync.lock first.
+        #[cfg(target_os = "macos")]
+        let result = result.and_then(|()| self.signal_domain());
         self.progress = None;
         if !partial || result.is_err() {
             self.last_attempt = Some(Instant::now());

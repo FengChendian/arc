@@ -150,11 +150,13 @@ impl Binding {
         {
             return Err("本地目录与已有同步目录或工作区配置重叠".into());
         }
-        if !cfg!(windows) {
+        if !cfg!(any(windows, target_os = "macos")) {
             return Err("同步盘需要 Windows".into());
         }
         #[cfg(windows)]
         drive::validate_root(&local)?;
+        #[cfg(target_os = "macos")]
+        let drive_id = drive::id_for_root(&local)?;
         match initial_source {
             Origin::Cloud => {
                 for item in fs::read_dir(&local).map_err(|_| LOCAL)? {
@@ -179,7 +181,10 @@ impl Binding {
             op.prepare_directory(&prefix, initial_source).await
         })?;
         Ok(Self {
+            #[cfg(not(target_os = "macos"))]
             drive_id: Uuid::new_v4(),
+            #[cfg(target_os = "macos")]
+            drive_id,
             #[cfg(windows)]
             connection: None,
             storage_id,
@@ -215,7 +220,7 @@ impl Binding {
 
     #[cfg(not(windows))]
     pub fn shell_unavailable(&self) -> bool {
-        true
+        !cfg!(target_os = "macos")
     }
 
     pub fn with_schedule(mut self, schedule: SyncSchedule) -> Self {
@@ -272,6 +277,8 @@ impl Binding {
             }
             self.release_drive()?;
         }
+        #[cfg(target_os = "macos")]
+        self.remove_domain()?;
         Ok(())
     }
 }

@@ -110,6 +110,9 @@ impl Binding {
         t: &mut Track,
         keys: &BTreeSet<String>,
     ) -> Result<String> {
+        #[cfg(target_os = "macos")]
+        let path = self.staged(&t.key);
+        #[cfg(not(target_os = "macos"))]
         let path = self.local.join(&t.key);
         let conflict = t.conflict.as_mut().ok_or(BAD)?;
         let digest = conflict.local.content.clone();
@@ -137,6 +140,9 @@ impl Binding {
         {
             return Err(UNSAFE);
         }
+        #[cfg(target_os = "macos")]
+        let dest = self.staged(&name);
+        #[cfg(not(target_os = "macos"))]
         let dest = self.local.join(&name);
         // Materialize the approved copy first. A crash while uploading it must
         // never turn a missing, not-yet-created local path into a deletion.

@@ -62,6 +62,8 @@ impl Workspace {
 
 impl Binding {
     pub(super) fn metadata_dir(&self, create: bool) -> Result<PathBuf> {
+        #[cfg(target_os = "macos")]
+        self.check_root()?;
         if self.local.canonicalize().map_err(|_| LOCAL)? != self.local {
             return Err(UNSAFE);
         }

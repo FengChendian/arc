@@ -1,0 +1,35 @@
+name: Check Arc for Apple Silicon
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'macos/**'
+      - 'assets/**'
+      - 'Cargo.*'
+      - 'build.rs'
+      - '.github/workflows/check-macos-arm64.yml'
+permissions:
+  contents: read
+jobs:
+  finder:
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify native toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
+          rustup default stable
+          xcodebuild -version
+      - name: Test with isolated temporary data and mock storage
+        run: |
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          TMPDIR="$work" cargo test --locked --target aarch64-apple-darwin --bin arc
+      - name: Build and verify application and File Provider bundles
+        run: bash macos/build.sh --check

@@ -3,6 +3,15 @@ name = "arc"
 version = "0.1.2"
 edition = "2024"
 
+# Build the same Rust protocol for the extension without starting GPUI.
+[[example]]
+name = "arc_provider"
+path = "src/provider.rs"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+
 [features]
 # Run the local UI demo with cargo run --features demo.
 demo = []

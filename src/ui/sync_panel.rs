@@ -154,7 +154,10 @@ impl MainApp {
             .profile(binding.storage_id)
             .map(|p| format!("{}  ·  {}/{}", p.name, p.bucket, binding.prefix))
             .unwrap_or_else(|| "关联的云端存储不可用".into());
+        #[cfg(not(target_os = "macos"))]
         let path = binding.local.display().to_string();
+        #[cfg(target_os = "macos")]
+        let path = format!("Finder · 位置 · {}", binding.domain_name());
         #[cfg(windows)]
         let path = path
             .strip_prefix(r"\\?\UNC\")
@@ -530,9 +533,15 @@ impl MainApp {
         };
         let id = binding.drive_id;
         let title = format!("解除「{}」的同步绑定？", entry.name);
+        #[cfg(not(target_os = "macos"))]
         let note = format!(
             "解绑后将从{}列表中移除「{}」。云端文件和本地完整文件会保留。仅在线的文件将移除本地占位，不会下载。",
             entry.kind.label(),
+            entry.name
+        );
+        #[cfg(target_os = "macos")]
+        let note = format!(
+            "将从 Finder 移除「{}」。云端文件保留，已同步的本地缓存将移除，系统会保留尚未上传的更改。",
             entry.name
         );
         window.open_alert_dialog(cx, move |dialog, _, _| {

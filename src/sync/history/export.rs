@@ -29,6 +29,34 @@ impl Workspace {
         })
     }
 }
+#[cfg(target_os = "macos")]
+impl Binding {
+    pub(in crate::sync) fn fetch_version(
+        &self,
+        storage: &Storage,
+        key: &str,
+        dest: &Path,
+    ) -> Result<()> {
+        let head = self
+            .tracks
+            .get(key)
+            .and_then(|t| t.base.as_ref())
+            .ok_or(BAD)?;
+        if !matches!(head.step.content, Content::File { .. }) {
+            return Err(UNSAFE);
+        }
+        Export {
+            storage: storage.clone(),
+            prefix: self.prefix.clone(),
+            key: key.to_string(),
+            repo: self.repo.ok_or(BAD)?,
+            step: head.step.clone(),
+            roots: vec![self.local.clone()],
+        }
+        .save(dest)
+    }
+}
+
 impl Export {
     pub(crate) fn save(self, dest: &Path) -> Result<()> {
         let dir = dest

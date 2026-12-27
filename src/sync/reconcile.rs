@@ -13,6 +13,7 @@ pub(super) struct Work {
 
 impl Binding {
     // No cloud calls before capturing the actual work-tree base.
+    #[cfg(windows)]
     pub(super) fn capture_tree(
         &mut self,
         scope: Option<BTreeSet<String>>,
@@ -258,6 +259,7 @@ impl Binding {
         }
         let indexing = history::project(op, self, !logs.is_empty()).await?;
         let repo = self.repo.ok_or(BAD)?;
+        #[cfg(windows)]
         if let Some(c) = &self.connection {
             c.set_repo(repo)
         }
@@ -429,6 +431,7 @@ impl Binding {
         if conflict {
             return Err(CONFLICT);
         }
+        #[cfg(windows)]
         self.publish_directories(&keys, partial);
         *changed |= std::mem::take(&mut self.initializing);
         Ok(())
@@ -443,6 +446,9 @@ impl Binding {
         keys: &BTreeSet<String>,
         recycle: &impl Fn(&Path) -> Result<()>,
     ) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        let path = self.staged(&t.key);
+        #[cfg(not(target_os = "macos"))]
         let path = self.local.join(&t.key);
         let object = format!("{}{}", self.prefix, t.key);
         if w.plan == Plan::Idle && t.applying.is_none() {
@@ -562,7 +568,11 @@ fn path_collision(tree: &local::Tree, objects: &Objects) -> Option<(String, Sync
         {
             let name = &path[..end];
             let kind = (name, end != path.len() || key.ends_with('/'));
-            if let Some(seen) = names.insert(name.to_lowercase(), kind)
+            #[cfg(target_os = "macos")]
+            let folded = drive::fold(name);
+            #[cfg(not(target_os = "macos"))]
+            let folded = name.to_lowercase();
+            if let Some(seen) = names.insert(folded, kind)
                 && seen != kind
             {
                 let reason = if seen.1 != kind.1 {

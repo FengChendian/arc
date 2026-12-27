@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod apple;
 mod cloud;
 #[cfg(feature = "demo")]
 mod demo;

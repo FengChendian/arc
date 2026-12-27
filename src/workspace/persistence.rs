@@ -29,6 +29,9 @@ impl Workspace {
         } else {
             "workspace.json"
         };
+        #[cfg(target_os = "macos")]
+        let dir = crate::apple::container()?;
+        #[cfg(not(target_os = "macos"))]
         let dir = dirs::data_local_dir().ok_or(io::ErrorKind::NotFound)?;
         let mut workspace = Self::open(dir.join("ArcSync").join(file))?;
         workspace.hide_legacy_unbound();

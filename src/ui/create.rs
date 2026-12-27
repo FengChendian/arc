@@ -19,6 +19,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
+#[cfg(not(target_os = "macos"))]
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -205,6 +206,7 @@ impl CreateForm {
             .ok_or("请先添加云端存储")?;
         let name = self.name.read(cx).value().trim().to_owned();
         let description = self.description.read(cx).value();
+        #[cfg(not(target_os = "macos"))]
         let local = PathBuf::from(self.local.read(cx).value().trim());
         let app = self.owner.upgrade().ok_or("工作区已关闭")?;
         let workspace = &app.read(cx).workspace;
@@ -224,6 +226,10 @@ impl CreateForm {
         cx.notify();
         window.refresh();
         let task = cx.background_executor().spawn(async move {
+            #[cfg(target_os = "macos")]
+            let binding =
+                Binding::prepare_finder(&profile, &directory, &reserved, excludes, source)?;
+            #[cfg(not(target_os = "macos"))]
             let binding = Binding::prepare_filtered(
                 &profile, &directory, &local, &reserved, excludes, source,
             )?;
@@ -369,10 +375,17 @@ impl Render for CreateForm {
         } else {
             "同步盘位置（本机 NTFS 空文件夹）"
         };
+        #[cfg(not(target_os = "macos"))]
         let hint = if upload {
             "云端一级文件夹必须为空。原路径保存当前文件，.arcsync 只存元数据。修改和删除双向同步，请只通过 Arc 写入。"
         } else {
             "云端文件按需下载。首次接入普通目录会读取文件建立哈希索引。发生冲突时保留两端内容，等待你选择。"
+        };
+        #[cfg(target_os = "macos")]
+        let hint = if upload {
+            "将在 Finder 中创建空同步盘。创建成功后，将本地文件拖入同步盘即可上传。"
+        } else {
+            "位置由 Finder 管理，打开文件时按需下载。首次接入未建立索引的目录会读取正文计算摘要。"
         };
         let direction = |id: &'static str, label: &'static str, mode: StartMode, active: bool| {
             Button::new(id)
@@ -397,16 +410,30 @@ impl Render for CreateForm {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().font_weight(FontWeight::MEDIUM).child("首次同步方向"))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(
+                        if cfg!(target_os = "macos") {
+                            "Finder 同步盘"
+                        } else {
+                            "首次同步方向"
+                        },
+                    ))
                     .child(direction(
                         "from-cloud",
-                        "云端 → 本地",
+                        if cfg!(target_os = "macos") {
+                            "接入已有目录"
+                        } else {
+                            "云端 → 本地"
+                        },
                         StartMode::FromCloud,
                         !upload,
                     ))
                     .child(direction(
                         "from-local",
-                        "本地 → 云端",
+                        if cfg!(target_os = "macos") {
+                            "创建空盘"
+                        } else {
+                            "本地 → 云端"
+                        },
                         StartMode::ToNewFolder,
                         upload,
                     )),
@@ -475,29 +502,31 @@ impl Render for CreateForm {
                         }),
                 ),
             )
-            .child(
-                field(local_label.into()).child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Input::new(&self.local)
-                                .id("new-local")
-                                .aria_label(local_label)
-                                .flex_1()
-                                .min_w_0()
-                                .disabled(busy),
-                        )
-                        .child(
-                            Button::new("choose-folder")
-                                .outline()
-                                .label("浏览…")
-                                .disabled(busy)
-                                .on_click(
-                                    cx.listener(|form, _, window, cx| form.browse(window, cx)),
-                                ),
-                        ),
-                ),
-            )
+            .when(!cfg!(target_os = "macos"), |form| {
+                form.child(
+                    field(local_label.into()).child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Input::new(&self.local)
+                                    .id("new-local")
+                                    .aria_label(local_label)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .disabled(busy),
+                            )
+                            .child(
+                                Button::new("choose-folder")
+                                    .outline()
+                                    .label("浏览…")
+                                    .disabled(busy)
+                                    .on_click(
+                                        cx.listener(|form, _, window, cx| form.browse(window, cx)),
+                                    ),
+                            ),
+                    ),
+                )
+            })
             .child(
                 field("排除规则（用分号分隔）".into()).child(
                     Input::new(&self.excludes)
