@@ -1,11 +1,7 @@
 use super::*;
 pub(super) fn run<T>(storage: &Storage, f: impl AsyncFnOnce(Session) -> Result<T>) -> Result<T> {
     let storage = storage.authorized()?;
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| "无法启动网络服务")?
-        .block_on(async { f(Session::new(storage)?).await })
+    cloud::runtime()?.block_on(async { f(Session::new(storage)?).await })
 }
 
 // Each entry owns one top-level prefix. Never treat the whole bucket as a project.

@@ -56,11 +56,9 @@ async fn list_one(storage: &Storage) -> opendal::Result<()> {
 }
 
 pub fn probe(storage: &Storage) -> ConnectionStatus {
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return ConnectionStatus::Failed("无法启动网络服务".into());
+    let runtime = match super::runtime() {
+        Ok(runtime) => runtime,
+        Err(message) => return ConnectionStatus::Failed(message.into()),
     };
     let result = runtime
         .block_on(async { tokio::time::timeout(Duration::from_secs(12), list_one(storage)).await });

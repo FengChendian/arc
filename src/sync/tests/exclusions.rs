@@ -1,6 +1,62 @@
 use super::*;
 
 #[test]
+fn rule_hydration_can_use_the_sync_connection_during_a_blocking_rescan() {
+    use std::{
+        io::{BufRead, BufReader},
+        net::TcpListener,
+        thread,
+    };
+
+    // Unlike the other loopback fixtures, keep the first HTTP connection
+    // alive so the provider can reuse it while the scan waits for file data.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let storage = Storage {
+        endpoint: format!("http://{}", listener.local_addr().unwrap()),
+        bucket: "shared".into(),
+        region: "us-east-1".into(),
+        access_key_id: "example-id".into(),
+        access_key_secret: "example-secret".into(),
+        ..Default::default()
+    };
+    let server = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        let mut reader = BufReader::new(socket);
+        for _ in 0..2 {
+            let mut lines = (&mut reader).lines();
+            let Some(line) = lines.next() else { return };
+            assert!(line.unwrap().starts_with("HEAD /shared/docs/.ignore "));
+            while !lines.next().unwrap().unwrap().is_empty() {}
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nETag: \"rule\"\r\n\r\n"
+            )
+            .unwrap();
+        }
+    });
+
+    let result = run(&storage, async |op| {
+        assert!(op.object("docs/.ignore").await?.is_some());
+        // Model fs::read_to_string waiting synchronously for CFAPI FETCH_DATA.
+        let other = storage.clone();
+        thread::spawn(move || {
+            run(&other, async |client| {
+                tokio::time::timeout(Duration::from_secs(3), client.object("docs/.ignore"))
+                    .await
+                    .map_err(|_| SyncError::Network)?
+            })
+        })
+        .join()
+        .unwrap()
+    });
+    assert!(result.unwrap().is_some());
+    server.join().unwrap();
+}
+
+#[test]
 fn incremental_saves_detect_new_rule_spellings_and_updates() {
     let tmp = tempfile::tempdir().unwrap();
     let (storage, bucket) = seeded(&[("keep", "base")]);
