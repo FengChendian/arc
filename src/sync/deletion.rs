@@ -27,6 +27,7 @@ impl Binding {
         works: &[Work],
         files: &BTreeSet<String>,
         objects: &Objects,
+        paired: &BTreeSet<String>,
         changed: &mut bool,
     ) -> Result<()> {
         let mut deletes = vec![];
@@ -42,6 +43,11 @@ impl Binding {
                 (Plan::Pull, false, true) => Origin::Local,
                 _ => continue,
             };
+            // A verified move retains a live copy. Only count genuinely
+            // destructive operations towards bulk deletion review.
+            if !t.excluded && paired.contains(&w.key) {
+                continue;
+            }
             excluded |= t.excluded;
             deletes.push((w.key.clone(), side, format!("{}:{}", local.rev, remote.rev)));
         }

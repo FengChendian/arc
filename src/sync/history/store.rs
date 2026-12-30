@@ -14,6 +14,10 @@ pub(in crate::sync) struct Track {
     pub flight: Option<Flight>,
     pub blocked: Option<Intent>,
     pub excluded: bool,
+    // The NTFS ID survives a directory rename even for an empty marker.
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_id: Option<u64>,
     // File Provider can evict the visible .ignore at any time.
     #[cfg(target_os = "macos")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -26,6 +30,8 @@ pub(in crate::sync) struct Track {
 pub(in crate::sync) struct Flight {
     pub op: Uuid,
     pub sent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_etag: Option<String>,
 }
 impl Track {
     pub fn new(key: &str) -> Self {
@@ -50,6 +56,33 @@ impl Track {
         self.conflict = None;
         true
     }
+    pub fn observe_rename(&mut self, key: &str, head: &Head, device: Uuid) -> Result<bool> {
+        let src = Rename {
+            key: key.into(),
+            rev: head.step.rev,
+            etag: head.etag.clone().ok_or(BAD)?,
+        };
+        if self.pending.last().is_some_and(|s| {
+            s.renamed_from.as_ref() == Some(&src) && s.content == head.step.content
+        }) {
+            return Ok(false);
+        }
+        if !self.pending.is_empty()
+            || self
+                .base
+                .as_ref()
+                .is_some_and(|h| !h.step.content.deleted())
+            || !self.observe(head.step.content.clone(), device)
+        {
+            return Err(DRIVE_BUSY);
+        }
+        let step = self.pending.last_mut().ok_or(BAD)?;
+        step.parents.push(src.rev);
+        step.renamed_from = Some(src);
+        self.check()?;
+        Ok(true)
+    }
+
     pub fn save(&self, dir: &Path) -> Result<()> {
         let path = dir.join(name(&self.key));
         if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file() || local::is_link(&m)) {
@@ -79,7 +112,18 @@ impl Track {
         }
         let mut prev = self.base.as_ref().map(|b| b.step.rev);
         for s in &self.pending {
-            if !s.content.valid(&self.key) || s.parents.as_slice() != prev.as_slice() {
+            let mut expected: Vec<_> = prev.into_iter().collect();
+            if let Some(src) = &s.renamed_from {
+                Track::new(&src.key).check()?;
+                if src.key == self.key
+                    || src.key.ends_with('/') != self.key.ends_with('/')
+                    || src.etag.is_empty()
+                {
+                    return Err(BAD);
+                }
+                expected.push(src.rev);
+            }
+            if !s.content.valid(&self.key) || s.parents != expected {
                 return Err(BAD);
             }
             prev = Some(s.rev);

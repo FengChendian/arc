@@ -8,7 +8,7 @@ pub(super) use placeholder::{exclude_checkpoint, placeholder, rule_placeholder, 
 mod provider;
 mod shell;
 mod watch;
-pub(super) use files::{apply, capture, identity_applied};
+pub(super) use files::{apply, capture, directory_id, identity_applied, move_folder, move_peer};
 
 use super::*;
 pub(super) use provider::Connection;

@@ -3,11 +3,14 @@
 use super::*;
 use history::{BAD, Content, Intent, Log, Plan, Step, Track};
 use remote::Objects;
+mod rename;
 
 // Conflict copies must avoid both occupied and excluded paths in this run.
 struct SyncPaths {
     keys: BTreeSet<String>,
     rules: local::Rules,
+    #[cfg(windows)]
+    renames: rename::Renames,
 }
 
 pub(super) enum Pass {
@@ -20,6 +23,7 @@ pub(super) struct Work {
     pub(super) log: Log,
     pub(super) plan: Plan,
     choice: Option<Choice>,
+    incoming: Option<String>,
 }
 
 impl Binding {
@@ -46,7 +50,13 @@ impl Binding {
         }
         let dir = self.history_dir()?;
         let mut keys = tree.files.clone();
+        let mut moved_dirs = if partial {
+            BTreeMap::new()
+        } else {
+            self.moved_directories(&tree)?
+        };
         if !partial {
+            keys.extend(moved_dirs.keys().cloned());
             keys.extend(self.tracks.keys().cloned());
             keys.extend(tree.empty.iter().cloned());
         }
@@ -57,6 +67,18 @@ impl Binding {
                 continue;
             }
             *current = Some(key.clone());
+            let moved = if !partial
+                && tree.files.contains(&key)
+                && self.tracks.get(&key).is_none_or(|t| {
+                    t.base.as_ref().is_none_or(|h| h.step.content.deleted())
+                        && t.applying.is_none()
+                        && (t.pending.is_empty()
+                            || t.tip().is_some_and(|s| s.renamed_from.is_some()))
+                }) {
+                self.moved_source(&tree, &key)?
+            } else {
+                moved_dirs.remove(&key)
+            };
             let t = self
                 .tracks
                 .entry(key.clone())
@@ -68,6 +90,13 @@ impl Binding {
                 }
                 continue;
             }
+            // Record the move first. A simultaneous content change becomes
+            // its child and is uploaded normally, preserving both revisions.
+            let renamed = if let Some((src, head)) = moved {
+                t.observe_rename(&src, &head, self.drive_id)?
+            } else {
+                false
+            };
             let content = if tree.files.contains(&key) {
                 drive::capture(&self.local.join(&key), t, self.repo, &self.control)?
             } else if tree.dirs.contains(&key) {
@@ -82,8 +111,19 @@ impl Binding {
                     if !tree.files.contains(&key)
                         || drive::identity_applied(&self.local.join(&key), &key, self.repo, &h)?
                     {
+                        if key.ends_with('/') {
+                            t.directory_id = if content.deleted() {
+                                None
+                            } else {
+                                Some(drive::directory_id(&self.local.join(&key))?)
+                            };
+                        }
                         t.accept(h);
                         t.save(&dir)?;
+                    } else {
+                        // Finish a pending identity update before observing this
+                        // version as a new edit on a receiving device.
+                        continue;
                     }
                 } else if content.deleted() && !h.step.content.deleted() {
                     // A staged replacement may have removed the old file before
@@ -105,7 +145,7 @@ impl Binding {
                     t.pending.clear();
                     t.save(&dir)?
                 }
-            } else if t.observe(content, self.drive_id) {
+            } else if t.observe(content, self.drive_id) || renamed {
                 t.save(&dir)?
             }
         }
@@ -158,6 +198,7 @@ impl Binding {
                 },
                 plan: Plan::Idle,
                 choice: None,
+                incoming: None,
             });
         }
         let old_tag = t.seen_tag.clone();
@@ -221,6 +262,11 @@ impl Binding {
         } else {
             plan
         };
+        let incoming = if plan == Plan::Pull {
+            log.graph.origin(&self.tracks)
+        } else {
+            None
+        };
         if matches!(plan, Plan::Pull | Plan::Idle) {
             // A pull only needs its head, not a second copy of every ancestor.
             log.graph = history::Graph {
@@ -234,6 +280,7 @@ impl Binding {
             log,
             plan,
             choice,
+            incoming,
         })
     }
 
@@ -394,7 +441,10 @@ impl Binding {
                 retire.insert(key.clone());
             }
         }
-        if let Some((k, e)) = path_collision(&tree, &objects, &retire) {
+        let collision = path_collision(&tree, &objects, &retire);
+        if let Some((k, e)) = collision.clone()
+            && (self.repo.is_none() || self.initializing || partial)
+        {
             *current = Some(k);
             return Err(e);
         }
@@ -423,7 +473,7 @@ impl Binding {
             }
             objects.retain(|key, _| !rules.excludes(key));
         }
-        let files = local_entries(tree, &objects);
+        let files = local_entries(&tree, &objects);
         let mut keys: BTreeSet<_> = files.iter().chain(objects.keys()).cloned().collect();
         if !partial {
             keys.extend(self.tracks.keys().filter(|k| !rules.excludes(k)).cloned());
@@ -451,14 +501,23 @@ impl Binding {
             .filter(|k| local::rule_file(k))
             .cloned()
             .collect();
-        order.sort_by_key(|k| k.matches('/').count());
+        let depths = self.rule_depths(op, &order, &objects, &logs).await?;
+        order.sort_by_key(|k| depths[k]);
         order.extend(keys.iter().filter(|k| !local::rule_file(k)).cloned());
         let mut order = std::collections::VecDeque::from(order);
         let mut rule_depth = None;
+        let mut moved_rules = Vec::new();
         while let Some(ref key) = order.pop_front() {
             let rule = local::rule_file(key);
-            if !indexing && rule_depth.is_some_and(|d| !rule || key.matches('/').count() > d) {
-                break;
+            if !indexing
+                && rule_depth
+                    .is_some_and(|d| !rule || depths.get(key).is_none_or(|depth| *depth > d))
+            {
+                if !rename::unchanged_rules(self, &works) {
+                    break;
+                }
+                moved_rules.append(&mut works);
+                rule_depth = None;
             }
             control.check()?;
             *current = Some(key.clone());
@@ -490,7 +549,7 @@ impl Binding {
                         && (matches!(work.plan, Plan::Pull | Plan::Conflict)
                             || self.tracks[key].applying.is_some())
                     {
-                        let depth = key.matches('/').count();
+                        let depth = *depths.get(key).ok_or(BAD)?;
                         if rule_depth.is_none() {
                             rule_depth = Some(depth);
                             works.clear();
@@ -509,6 +568,12 @@ impl Binding {
                 Err(e) => return Err(e),
             }
         }
+        if rule_depth.is_some() && rename::unchanged_rules(self, &works) {
+            moved_rules.append(&mut works);
+            rule_depth = None;
+        }
+        let rescan_rules = !moved_rules.is_empty();
+        works.append(&mut moved_rules);
         if indexing {
             if let Some((k, e)) = failure {
                 *current = Some(k);
@@ -552,10 +617,18 @@ impl Binding {
         {
             return Err(history::RETRY);
         }
+        let renames = self.rename_plan(&tree, &objects, &works, &retire, collision, current)?;
+        if rescan_rules && retire.is_empty() {
+            // Re-evaluate exclusions at the new prefix before touching new
+            // or unmatched children, including previously ignored files.
+            works.retain(|w| renames.folder_entries.contains(&w.key) || local::rule_file(&w.key));
+        }
         if !partial {
             *current = None;
-            self.review_deletes(&works, &files, &objects, changed)?
+            self.review_deletes(&works, &files, &objects, &renames.paired, changed)?
         }
+        #[cfg(windows)]
+        self.apply_folders(&renames, &works, &dir)?;
         // A destination must be durable before source deletion, children before parents.
         let deleting = |w: &Work| match w.plan {
             Plan::Push => self.tracks[&w.key]
@@ -600,7 +673,12 @@ impl Binding {
                     .collect(),
             )
         }
-        let paths = SyncPaths { keys, rules };
+        let paths = SyncPaths {
+            keys,
+            rules,
+            #[cfg(windows)]
+            renames,
+        };
         let total = works.len();
         let conflict = works
             .iter()
@@ -644,7 +722,7 @@ impl Binding {
         if conflict {
             return Err(CONFLICT);
         }
-        if rule_depth.is_some() || !retire.is_empty() {
+        if rescan_rules || rule_depth.is_some() || !retire.is_empty() {
             return Ok(Pass::Rescan);
         }
         #[cfg(windows)]
@@ -670,6 +748,14 @@ impl Binding {
         let path = self.local.join(&t.key);
         let object = format!("{}{}", self.prefix, t.key);
         if w.plan == Plan::Idle && t.applying.is_none() {
+            #[cfg(windows)]
+            if t.key.ends_with('/')
+                && t.directory_id.is_none()
+                && t.base.as_ref().is_some_and(|h| h.etag.is_some())
+            {
+                t.directory_id = Some(drive::directory_id(&path)?);
+                t.save(dir)?;
+            }
             if t.excluded {
                 t.excluded = false;
                 t.save(dir)?
@@ -702,20 +788,32 @@ impl Binding {
         } else {
             let local = t.tip().ok_or(BAD)?.clone();
             if local.content.deleted() {
-                if path.try_exists().map_err(|_| LOCAL)? {
+                if local::exists_key(&path, &t.key)? {
                     return Err(DRIVE_BUSY);
                 }
             } else if !t.key.ends_with('/')
+                && !(cfg!(target_os = "macos") && local.renamed_from.is_some())
                 && drive::capture(&path, t, self.repo, &self.control)? != local.content
             {
                 return Err(DRIVE_BUSY);
             }
-            let mut steps: Vec<_> = t
-                .pending
-                .iter()
-                .filter(|s| !w.log.graph.nodes.contains_key(&s.rev))
-                .cloned()
-                .collect();
+            let mut steps = Vec::new();
+            if let Some(src) = t.pending.first().and_then(|s| s.renamed_from.as_ref()) {
+                let source = self.tracks.get(&src.key).ok_or(BAD)?;
+                if source.excluded
+                    || !source.tip().is_some_and(|s| s.content.deleted())
+                    || source.base.as_ref().and_then(|h| h.etag.as_deref()) != Some(&src.etag)
+                {
+                    return Err(history::RETRY);
+                }
+                steps = w.log.inherit(source, src.rev)?;
+            }
+            steps.extend(
+                t.pending
+                    .iter()
+                    .filter(|s| !w.log.graph.nodes.contains_key(&s.rev))
+                    .cloned(),
+            );
             if w.plan != Plan::Push {
                 let remote = &w.log.graph.head.as_ref().ok_or(BAD)?.step;
                 let content = if w.choice == Some(Choice::Local) {
@@ -741,11 +839,38 @@ impl Binding {
         };
         let own = t.tip().is_some_and(|s| s.content == h.step.content);
         #[cfg(target_os = "macos")]
-        t.cache_rule(io, &object, &h).await?;
-        t.applying = Some(h.clone());
-        t.save(dir)?;
+        {
+            if local::rule_file(&t.key)
+                && let Some(src) = &w.incoming
+            {
+                t.rule_text = self.tracks[src].rule_text.clone();
+            }
+            t.cache_rule(io, &object, &h).await?;
+        }
+        if t.applying.as_ref() != Some(&h) {
+            t.applying = Some(h.clone());
+            t.save(dir)?;
+        }
+        #[cfg(windows)]
+        if let Some(src) = paths.renames.peers.get(&t.key) {
+            drive::move_peer(
+                self,
+                src,
+                &t.key,
+                &h,
+                paths.renames.folder_entries.contains(&t.key),
+            )?;
+        }
         let applied = drive::apply(self, t, &h, recycle);
         if applied.is_ok() || (own && w.plan == Plan::Push) {
+            #[cfg(windows)]
+            if t.key.ends_with('/') {
+                t.directory_id = if h.step.content.deleted() {
+                    None
+                } else {
+                    Some(drive::directory_id(&path)?)
+                };
+            }
             t.accept(h);
             t.save(dir)?;
         }
@@ -753,8 +878,8 @@ impl Binding {
     }
 }
 
-fn local_entries(tree: local::Tree, objects: &Objects) -> BTreeSet<String> {
-    let mut files = tree.files;
+fn local_entries(tree: &local::Tree, objects: &Objects) -> BTreeSet<String> {
+    let mut files = tree.files.clone();
     // Only empty leaf directories need S3 markers. Preserve explicit markers
     // even if they now contain files. Never remove a populated directory.
     // A remote child makes an implicit directory, even without a marker.

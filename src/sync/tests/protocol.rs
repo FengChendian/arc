@@ -77,7 +77,7 @@ pub(super) struct Bucket {
     pub hook: Option<Hook>,
     parts: BTreeMap<usize, Vec<u8>>,
     lose_commit: bool,
-    fail_commit: bool,
+    pub(super) fail_commit: bool,
 }
 fn tag(data: &[u8]) -> String {
     format!("\"{}\"", hex::encode(Sha256::digest(data)))
@@ -191,6 +191,31 @@ pub(super) fn serve() -> (Storage, Arc<Mutex<Bucket>>) {
             } else if query.contains_key("uploads") {
                 b.parts.clear();
                 body=b"<InitiateMultipartUploadResult><UploadId>id+1=</UploadId></InitiateMultipartUploadResult>".to_vec()
+            } else if let Some(src) = headers
+                .get("x-amz-copy-source")
+                .or_else(|| headers.get("x-oss-copy-source"))
+            {
+                assert!(bytes.is_empty());
+                let src = opendal::raw::percent_decode_path(src.strip_prefix("/shared/").unwrap());
+                let data = b.objects.get(&src).cloned().unwrap();
+                let condition = headers
+                    .get("x-amz-copy-source-if-match")
+                    .or_else(|| headers.get("x-oss-copy-source-if-match"));
+                if condition != Some(&tag(&data)) || old.is_some() {
+                    status = "412 Precondition Failed";
+                } else {
+                    assert!(
+                        headers.contains_key("if-none-match")
+                            || headers.contains_key("x-oss-forbid-overwrite")
+                    );
+                    body = format!(
+                        "<CopyObjectResult><ETag>{}</ETag></CopyObjectResult>",
+                        tag(&data)
+                    )
+                    .into_bytes();
+                    b.objects.insert(key.clone(), data);
+                    b.writes.push(key.clone());
+                }
             } else if let Some(n) = query.get("partNumber") {
                 b.parts.insert(n.parse().unwrap(), bytes);
             } else if query.contains_key("uploadId") && method == "DELETE" {
@@ -652,5 +677,79 @@ fn competing_prepare_and_ambiguous_put_do_not_steal_the_path() {
             Ok(())
         })
         .unwrap()
+    }
+}
+
+#[test]
+fn rename_uses_conditional_server_copy_and_imports_ancestors() {
+    for oss in [true, false] {
+        let (storage, bucket) = serve();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let path = dir.join("src");
+        let repo = Uuid::new_v4();
+        let device = Uuid::new_v4();
+        run(&storage, async |mut op| {
+            if oss {
+                op.oss = Some(oss::Client::new(
+                    &storage,
+                    format!("{}/shared/", storage.endpoint),
+                ));
+            }
+            let control = job::Control::default();
+            let io = Transfer {
+                op: &op,
+                cache: dir,
+                control: &control,
+            };
+            let mut src = Track::new("src");
+            let mut journal = log(&op, &mut src, repo).await?;
+            for text in ["first", "second"] {
+                src.observe(file(text), device);
+                fs::write(&path, text).unwrap();
+                let i = intent(&src, &journal.graph, device);
+                let h = history::publish(&io, "docs/src", &path, dir, &mut src, &mut journal, i)
+                    .await?;
+                src.accept(h);
+            }
+            fs::remove_file(&path).unwrap();
+            bucket.lock().unwrap().requests.clear();
+            let mut dest = Track::new("dest");
+            let mut dest_log = log(&op, &mut dest, repo).await?;
+            let base = src.base.as_ref().unwrap();
+            dest.observe_rename("src", base, device)?;
+            let mut i = intent(&dest, &dest_log.graph, device);
+            i.steps.splice(0..0, dest_log.inherit(&src, base.step.rev)?);
+            let h = history::publish(
+                &io,
+                "docs/dest",
+                &dir.join("dest"),
+                dir,
+                &mut dest,
+                &mut dest_log,
+                i,
+            )
+            .await?;
+            let fresh = log(&op, &mut Track::new("dest"), repo).await?;
+            assert_eq!(fresh.graph.head, Some(h));
+            for (rev, step) in &journal.graph.nodes {
+                assert_eq!(&fresh.graph.nodes[rev], step);
+            }
+            let state = bucket.lock().unwrap();
+            assert_eq!(state.objects["docs/dest"], b"second");
+            assert!(
+                !state
+                    .requests
+                    .iter()
+                    .any(|r| r.starts_with("GET /shared/docs/src "))
+            );
+            assert!(state.requests.iter().any(|r| r.contains(if oss {
+                "x-oss-copy-source-if-match"
+            } else {
+                "x-amz-copy-source-if-match"
+            })));
+            Ok(())
+        })
+        .unwrap();
     }
 }

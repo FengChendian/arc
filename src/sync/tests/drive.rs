@@ -1,4 +1,5 @@
 use super::*;
+use crate::sync::drive::directory_id;
 use std::os::windows::ffi::OsStrExt;
 use windows_sys::Win32::Storage::CloudFilters::CfUnregisterSyncRoot;
 
@@ -313,14 +314,34 @@ fn remote_delete_recycles_a_downloaded_file() {
 
 #[test]
 #[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
-fn rename_cold_placeholder_uploads_before_deleting_the_source() {
+fn rename_cold_placeholder_copies_before_deleting_the_source() {
     let (s, bucket) = seeded(&[("a.txt", "hello")]);
     let (dir, mut b) = join(&s);
     let path = dir.path().join("b.txt");
+    let original = b.tracks["a.txt"].base.clone().unwrap();
+    bucket.lock().unwrap().requests.clear();
     fs::rename(dir.path().join("a.txt"), &path).unwrap();
     b.sync(&s);
     assert_eq!(b.error, None);
     let state = bucket.lock().unwrap();
+    assert!(
+        state
+            .requests
+            .iter()
+            .all(|r| !r.starts_with("GET /shared/docs/a.txt ")
+                && !r.starts_with("GET /shared/docs/b.txt "))
+    );
+    assert!(
+        state
+            .requests
+            .iter()
+            .any(|r| r.starts_with("PUT /shared/docs/b.txt ")
+                && r.contains("x-amz-copy-source-if-match"))
+    );
+    assert_eq!(
+        b.tracks["b.txt"].base.as_ref().unwrap().step.parents,
+        [original.step.rev]
+    );
     assert_eq!(state.objects["docs/b.txt"], b"hello");
     assert!(!state.objects.contains_key("docs/a.txt"));
     assert_eq!(
@@ -332,6 +353,7 @@ fn rename_cold_placeholder_uploads_before_deleting_the_source() {
             .collect::<Vec<_>>(),
         ["docs/b.txt", "docs/a.txt"]
     );
+    drop(state);
     assert_eq!(fs::read(path).unwrap(), b"hello");
 }
 
@@ -547,4 +569,614 @@ fn nested_atomic_save_checks_only_its_remote_version_and_preserves_conflict() {
     assert_eq!(b.issues().len(), 1);
     assert_eq!(fs::read(path).unwrap(), b"local edit");
     assert_rule_probes_only(&bucket.lock().unwrap().requests, &["", "sub/"]);
+}
+
+#[test]
+#[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
+fn rename_case_round_trip_preserves_history_and_peer_placeholder() {
+    let (s, bucket) = seeded(&[("a.txt", "hello")]);
+    let (dir, mut b) = join(&s);
+    let (other, mut peer) = join(&s);
+    let initial = b.tracks["a.txt"].base.clone().unwrap();
+    for (src, dest) in [
+        ("a.txt", "A.TXT"),
+        ("A.TXT", "a.txt"),
+        ("a.txt", "final.txt"),
+    ] {
+        bucket.lock().unwrap().requests.clear();
+        let prev = b.tracks[src].base.as_ref().unwrap().step.rev;
+        fs::rename(dir.path().join(src), dir.path().join(dest)).unwrap();
+        b.sync(&s);
+        assert_eq!(b.error, None, "local {src} -> {dest}");
+        peer.sync(&s);
+        assert_eq!(peer.error, None, "peer {src} -> {dest}");
+        assert!(local::exists_exact(&other.path().join(dest)).unwrap());
+        assert!(!local::exists_exact(&other.path().join(src)).unwrap());
+        let current = &peer.tracks[dest];
+        assert!(current.seen.contains(&initial.step.rev.to_string()));
+        assert_eq!(
+            current.base.as_ref().unwrap().step.parents.last(),
+            Some(&prev)
+        );
+        let state = bucket.lock().unwrap();
+        assert!(!state.objects.contains_key(&format!("docs/{src}")));
+        assert_eq!(state.objects[&format!("docs/{dest}")], b"hello");
+        assert_eq!(
+            state
+                .requests
+                .iter()
+                .filter(|r| r.contains("x-amz-copy-source-if-match"))
+                .count(),
+            1
+        );
+        assert!(
+            state
+                .requests
+                .iter()
+                .all(|r| !r.starts_with(&format!("GET /shared/docs/{src} "))
+                    && !r.starts_with(&format!("GET /shared/docs/{dest} ")))
+        );
+    }
+    assert_eq!(fs::read(other.path().join("final.txt")).unwrap(), b"hello");
+}
+
+#[test]
+#[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
+fn rename_with_edits_keeps_local_changes_and_peer_history() {
+    let (s, bucket) = seeded(&[("draft.txt", "first")]);
+    let (dir, mut b) = join(&s);
+    let (other, mut peer) = join(&s);
+    let original = b.tracks["draft.txt"].base.as_ref().unwrap().step.rev;
+    let old = dir.path().join("draft.txt");
+    assert_eq!(fs::read(&old).unwrap(), b"first");
+    let new = dir.path().join("Draft.txt");
+    fs::rename(&old, &new).unwrap();
+    fs::write(&new, "other").unwrap();
+    b.sync(&s);
+    assert_eq!(b.error, None);
+    assert_eq!(bucket.lock().unwrap().objects["docs/Draft.txt"], b"other");
+    fs::write(&new, "third").unwrap();
+    b.sync(&s);
+    assert_eq!(b.error, None);
+    peer.sync(&s);
+    assert_eq!(peer.error, None);
+    assert!(
+        peer.tracks["Draft.txt"]
+            .seen
+            .contains(&original.to_string())
+    );
+    assert_eq!(fs::read(other.path().join("Draft.txt")).unwrap(), b"third");
+    bucket.lock().unwrap().requests.clear();
+    fs::rename(new, dir.path().join("final")).unwrap();
+    b.sync(&s);
+    assert_eq!(b.error, None);
+    let state = bucket.lock().unwrap();
+    assert_eq!(state.objects["docs/final"], b"third");
+    assert!(
+        state
+            .requests
+            .iter()
+            .any(|r| r.contains("x-amz-copy-source-if-match"))
+    );
+}
+
+#[test]
+#[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
+fn rename_copy_failure_keeps_source() {
+    let (s, bucket) = seeded(&[("old", "hello")]);
+    let (dir, mut b) = join(&s);
+    fs::rename(dir.path().join("old"), dir.path().join("OLD")).unwrap();
+    {
+        let mut state = bucket.lock().unwrap();
+        state.requests.clear();
+        state.fail = Some("PUT /shared/docs/OLD ".into());
+    }
+    b.sync(&s);
+    assert!(b.error.is_some());
+    let state = bucket.lock().unwrap();
+    assert_eq!(state.objects["docs/old"], b"hello");
+    assert!(!state.objects.contains_key("docs/OLD"));
+}
+
+#[test]
+#[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
+fn rename_lost_commit_recovers_without_downloading() {
+    let (s, bucket) = seeded(&[("old", "hello")]);
+    let (dir, mut b) = join(&s);
+    fs::rename(dir.path().join("old"), dir.path().join("OLD")).unwrap();
+    {
+        let mut state = bucket.lock().unwrap();
+        state.requests.clear();
+        state.fail_commit = true;
+    }
+    b.sync(&s);
+    assert!(b.error.is_some());
+    assert_eq!(bucket.lock().unwrap().objects["docs/old"], b"hello");
+    b.sync(&s);
+    assert_eq!(b.error, None);
+    let state = bucket.lock().unwrap();
+    assert!(!state.objects.contains_key("docs/old"));
+    assert_eq!(state.objects["docs/OLD"], b"hello");
+    assert!(state.requests.iter().all(
+        |r| !r.starts_with("GET /shared/docs/old ") && !r.starts_with("GET /shared/docs/OLD ")
+    ));
+}
+
+#[test]
+#[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
+fn rename_offline_peer_follows_intermediate_names() {
+    let (s, bucket) = seeded(&[("report", "one")]);
+    let (dir, mut b) = join(&s);
+    let (other, mut peer) = join(&s);
+    bucket.lock().unwrap().requests.clear();
+    for (old, new) in [("report", "draft"), ("draft", "REPORT")] {
+        fs::rename(dir.path().join(old), dir.path().join(new)).unwrap();
+        b.sync(&s);
+        assert_eq!(b.error, None);
+    }
+    peer.sync(&s);
+    assert_eq!(peer.error, None);
+    assert!(local::exists_exact(&other.path().join("REPORT")).unwrap());
+    assert!(!local::exists_exact(&other.path().join("report")).unwrap());
+    let state = bucket.lock().unwrap();
+    assert!(
+        !state
+            .requests
+            .iter()
+            .any(|r| r.starts_with("GET /shared/docs/report ")
+                || r.starts_with("GET /shared/docs/draft "))
+    );
+}
+
+#[test]
+#[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
+fn folder_rename_copies_subtree_and_changes_only_parent_case() {
+    let (s, bucket) = seeded(&[
+        ("base/Docs/cold", "cold"),
+        ("base/Docs/nested/warm", "warm"),
+        ("base/Docs/empty/", ""),
+        ("base/Docs/three", "third"),
+        ("base/Docs/four", "last"),
+    ]);
+    let (dir, mut b) = join(&s);
+    let (other, mut peer) = join(&s);
+    for root in [&dir, &other] {
+        assert_eq!(
+            fs::read(root.path().join("base/Docs/nested/warm")).unwrap(),
+            b"warm"
+        );
+    }
+    for (src, dest) in [("Docs", "DOCS"), ("DOCS", "Renamed"), ("Renamed", "Docs")] {
+        bucket.lock().unwrap().requests.clear();
+        let old = format!("base/{src}");
+        let new = format!("base/{dest}");
+        let prev = b.tracks[&format!("{old}/cold")]
+            .base
+            .as_ref()
+            .unwrap()
+            .step
+            .rev;
+        fs::rename(dir.path().join(&old), dir.path().join(&new)).unwrap();
+        b.sync(&s);
+        assert_eq!(b.error, None, "local {old} -> {new}");
+        peer.sync(&s);
+        assert_eq!(peer.error, None, "peer {old} -> {new}");
+        for root in [&dir, &other] {
+            assert!(local::exists_exact(&root.path().join(&new)).unwrap());
+            assert!(!local::exists_exact(&root.path().join(&old)).unwrap());
+            assert!(root.path().join(&new).join("empty").is_dir());
+            assert_eq!(
+                fs::read(root.path().join(&new).join("nested/warm")).unwrap(),
+                b"warm"
+            );
+        }
+        assert_eq!(
+            peer.tracks[&format!("{new}/cold")]
+                .base
+                .as_ref()
+                .unwrap()
+                .step
+                .parents
+                .last(),
+            Some(&prev)
+        );
+        let state = bucket.lock().unwrap();
+        assert!(
+            !state
+                .objects
+                .keys()
+                .any(|k| k.starts_with(&format!("docs/{old}/")))
+        );
+        assert_eq!(state.objects[&format!("docs/{new}/cold")], b"cold");
+        assert_eq!(state.objects[&format!("docs/{new}/nested/warm")], b"warm");
+        assert!(state.objects.contains_key(&format!("docs/{new}/empty/")));
+        assert_eq!(
+            state
+                .requests
+                .iter()
+                .filter(|r| r.contains("x-amz-copy-source-if-match"))
+                .count(),
+            4
+        );
+        assert!(
+            !state
+                .requests
+                .iter()
+                .any(|r| r.starts_with("GET /shared/docs/base/")),
+            "unexpected download"
+        );
+    }
+    assert_eq!(
+        fs::read(other.path().join("base/Docs/cold")).unwrap(),
+        b"cold"
+    );
+}
+
+#[test]
+#[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
+fn folder_rename_empty_marker_retains_history() {
+    let (s, bucket) = seeded(&[("empty/", "")]);
+    let (dir, mut b) = join(&s);
+    let (other, mut peer) = join(&s);
+    let prev = b.tracks["empty/"].base.as_ref().unwrap().step.rev;
+    // An upgraded binding may be renamed before its first full check.
+    let history = b.history_dir().unwrap();
+    let track = b.tracks.get_mut("empty/").unwrap();
+    assert!(track.directory_id.take().is_some());
+    track.save(&history).unwrap();
+    fs::rename(dir.path().join("empty"), dir.path().join("EMPTY")).unwrap();
+    b.sync(&s);
+    assert_eq!(b.error, None);
+    peer.sync(&s);
+    assert_eq!(peer.error, None);
+    assert!(local::exists_exact(&other.path().join("EMPTY")).unwrap());
+    assert!(!local::exists_exact(&other.path().join("empty")).unwrap());
+    assert_eq!(
+        peer.tracks["EMPTY/"].base.as_ref().unwrap().step.parents,
+        [prev]
+    );
+    let state = bucket.lock().unwrap();
+    assert!(!state.objects.contains_key("docs/empty/"));
+    assert!(state.objects.contains_key("docs/EMPTY/"));
+}
+
+#[test]
+#[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
+fn folder_rename_keeps_rules_and_cold_children() {
+    let (s, bucket) = seeded(&[
+        ("tree/.ignore", "*.log\n"),
+        ("tree/sub/.ignore", "*.tmp\n"),
+        ("tree/sub/file", "body"),
+    ]);
+    let (dir, mut b) = join(&s);
+    let (other, mut peer) = join(&s);
+    for (src, dest) in [("tree", "Tree"), ("Tree", "Other")] {
+        bucket.lock().unwrap().requests.clear();
+        fs::rename(dir.path().join(src), dir.path().join(dest)).unwrap();
+        b.sync(&s);
+        assert_eq!(b.error, None, "local {src} -> {dest}");
+        peer.sync(&s);
+        assert_eq!(peer.error, None, "peer {src} -> {dest}");
+        assert!(local::exists_exact(&other.path().join(dest)).unwrap());
+        assert!(!local::exists_exact(&other.path().join(src)).unwrap());
+        let state = bucket.lock().unwrap();
+        assert_eq!(state.objects[&format!("docs/{dest}/.ignore")], b"*.log\n");
+        assert_eq!(
+            state
+                .requests
+                .iter()
+                .filter(|r| r.contains("x-amz-copy-source-if-match"))
+                .count(),
+            3
+        );
+        assert!(
+            !state
+                .requests
+                .iter()
+                .any(|r| r.starts_with(&format!("GET /shared/docs/{src}/"))
+                    || r.starts_with(&format!("GET /shared/docs/{dest}/")))
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
+fn folder_rename_resumes_after_peer_directory_moved() {
+    let (s, bucket) = seeded(&[("docs/one", "one"), ("docs/two", "two")]);
+    let (dir, mut b) = join(&s);
+    let (other, mut peer) = join(&s);
+    fs::rename(dir.path().join("docs"), dir.path().join("DOCS")).unwrap();
+    b.sync(&s);
+    assert_eq!(b.error, None);
+    bucket.lock().unwrap().requests.clear();
+    let mut interrupted = false;
+    peer.sync_with_recycle(
+        &s,
+        |_| Err(RECYCLE),
+        |_, _, key| {
+            if key == "DOCS/one" && !interrupted {
+                interrupted = true;
+                bucket.lock().unwrap().fail = Some("HEAD /shared/docs/DOCS/one ".into());
+            }
+        },
+    );
+    assert!(interrupted && peer.error.is_some());
+    assert!(local::exists_exact(&other.path().join("DOCS")).unwrap());
+    peer.sync(&s);
+    assert_eq!(peer.error, None);
+    {
+        let state = bucket.lock().unwrap();
+        assert!(!state.requests.iter().any(|r| r.starts_with("PUT ")
+            || r.starts_with("GET /shared/docs/docs/")
+            || r.starts_with("GET /shared/docs/DOCS/")));
+    }
+    assert_eq!(fs::read(other.path().join("DOCS/one")).unwrap(), b"one");
+    assert_eq!(fs::read(other.path().join("DOCS/two")).unwrap(), b"two");
+}
+
+#[test]
+#[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
+fn folder_rename_unrelated_case_alias_is_rejected() {
+    let (s, bucket) = seeded(&[("Docs/old", "one")]);
+    let (dir, mut b) = join(&s);
+    let (other, mut peer) = join(&s);
+    fs::rename(dir.path().join("Docs"), dir.path().join("DOCS")).unwrap();
+    fs::write(other.path().join("Docs/new"), "peer").unwrap();
+    peer.sync(&s);
+    assert_eq!(peer.error, None);
+    bucket.lock().unwrap().writes.clear();
+    b.sync(&s);
+    assert!(b.error.as_ref().is_some_and(|e| e.contains("路径大小写")));
+    let state = bucket.lock().unwrap();
+    assert!(state.writes.is_empty());
+    assert_eq!(state.objects["docs/Docs/new"], b"peer");
+    assert_eq!(state.objects["docs/Docs/old"], b"one");
+}
+
+// Assert on transport requests *after* reading the recipient's already
+// cached file. Replacing it with an online-only placeholder would cause GET.
+fn assert_server_moves(bucket: &protocol::Store, count: usize) {
+    let state = bucket.lock().unwrap();
+    let mut copies = 0;
+    for r in &state.requests {
+        if r.contains("x-amz-copy-source-if-match") {
+            copies += 1;
+            assert!(r.contains("if-none-match"));
+        } else if !r.contains("/.arcsync/") {
+            assert!(!r.starts_with("GET /shared/docs/"), "download: {r}");
+            if r.starts_with("PUT /shared/docs/") {
+                assert!(
+                    r.split_whitespace().nth(1).unwrap().ends_with('/'),
+                    "upload: {r}"
+                );
+            }
+        }
+    }
+    assert_eq!(copies, count);
+}
+
+#[test]
+#[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
+fn move_files_across_directories_preserves_cache_and_history() {
+    let (s, bucket) = seeded(&[
+        ("from/file", "v1"),
+        ("from/stay", "stay"),
+        ("to/keep", "keep"),
+        ("cold", "ice"),
+    ]);
+    let (dir, mut b) = join(&s);
+    let first = b.tracks["from/file"].base.as_ref().unwrap().step.rev;
+    fs::write(dir.path().join("from/file"), "v2").unwrap();
+    b.sync(&s);
+    assert_eq!(b.error, None);
+    let (remote, mut peer) = join(&s);
+    assert_eq!(fs::read(remote.path().join("from/file")).unwrap(), b"v2");
+    for (src, dest) in [
+        ("from/file", "to/file"),
+        ("to/file", "new/deeper/changed.txt"),
+        ("new/deeper/changed.txt", "from/file"),
+    ] {
+        let prev = b.tracks[src].base.as_ref().unwrap().step.rev;
+        bucket.lock().unwrap().requests.clear();
+        fs::create_dir_all(dir.path().join(dest).parent().unwrap()).unwrap();
+        fs::rename(dir.path().join(src), dir.path().join(dest)).unwrap();
+        b.sync(&s);
+        assert_eq!(b.error, None, "sending {src} -> {dest}");
+        peer.sync(&s);
+        assert_eq!(peer.error, None, "receiving {src} -> {dest}");
+        assert!(!remote.path().join(src).exists());
+        assert_eq!(fs::read(remote.path().join(dest)).unwrap(), b"v2");
+        let t = &peer.tracks[dest];
+        assert!(t.seen.contains(&first.to_string()));
+        assert_eq!(t.base.as_ref().unwrap().step.parents.last(), Some(&prev));
+        assert_server_moves(&bucket, 1);
+    }
+    bucket.lock().unwrap().requests.clear();
+    fs::rename(dir.path().join("cold"), dir.path().join("to/cold")).unwrap();
+    b.sync(&s);
+    assert_eq!(b.error, None);
+    peer.sync(&s);
+    assert_eq!(peer.error, None);
+    assert_server_moves(&bucket, 1);
+    assert_eq!(fs::read(remote.path().join("to/cold")).unwrap(), b"ice");
+}
+
+#[test]
+#[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
+fn move_tree_between_different_depths_preserves_hot_and_cold_files() {
+    let (s, bucket) = seeded(&[
+        ("in/keep", "keep"),
+        ("out/keep", "keep"),
+        ("in/tree/.ignore", "*.log\n"),
+        ("in/tree/warm", "warm"),
+        ("in/tree/sub/cold", "cold"),
+        ("in/tree/sub/.ignore", "*.tmp\n"),
+        ("in/tree/sub/empty/", ""),
+    ]);
+    let (dir, mut b) = join(&s);
+    let (remote, mut peer) = join(&s);
+    assert_eq!(
+        fs::read(remote.path().join("in/tree/warm")).unwrap(),
+        b"warm"
+    );
+    fs::write(remote.path().join("in/tree/sub/private.tmp"), "private").unwrap();
+    for (src, dest) in [
+        ("in/tree", "out/new/deeper/tree"),
+        ("out/new/deeper/tree", "project"),
+        ("project", "in/tree"),
+    ] {
+        let source = format!("{src}/sub/cold");
+        let target = format!("{dest}/sub/cold");
+        let prev = b.tracks[&source].base.as_ref().unwrap().step.rev;
+        let id = directory_id(&remote.path().join(src)).unwrap();
+        bucket.lock().unwrap().requests.clear();
+        fs::create_dir_all(dir.path().join(dest).parent().unwrap()).unwrap();
+        fs::rename(dir.path().join(src), dir.path().join(dest)).unwrap();
+        b.sync(&s);
+        assert_eq!(b.error, None, "sending {src} -> {dest}");
+        peer.sync(&s);
+        assert_eq!(peer.error, None, "receiving {src} -> {dest}");
+        assert!(!remote.path().join(src).exists());
+        assert_eq!(directory_id(&remote.path().join(dest)).unwrap(), id);
+        assert_eq!(
+            fs::read(remote.path().join(dest).join("warm")).unwrap(),
+            b"warm"
+        );
+        assert!(remote.path().join(dest).join("sub/empty").is_dir());
+        assert_eq!(
+            fs::read(remote.path().join(dest).join("sub/private.tmp")).unwrap(),
+            b"private"
+        );
+        assert!(
+            !bucket
+                .lock()
+                .unwrap()
+                .objects
+                .keys()
+                .any(|k| k.ends_with("private.tmp"))
+        );
+        assert_eq!(
+            peer.tracks[&target]
+                .base
+                .as_ref()
+                .unwrap()
+                .step
+                .parents
+                .last(),
+            Some(&prev)
+        );
+        assert_server_moves(&bucket, 4);
+        let state = bucket.lock().unwrap();
+        assert_eq!(state.objects[&format!("docs/{target}")], b"cold");
+        assert!(!state.objects.contains_key(&format!("docs/{source}")));
+    }
+    assert_eq!(
+        fs::read(remote.path().join("in/tree/sub/cold")).unwrap(),
+        b"cold"
+    );
+}
+
+#[test]
+#[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
+fn move_empty_directory_across_parents_retains_marker_history() {
+    let (s, bucket) = seeded(&[("left/empty/", ""), ("left/stay", "a"), ("right/stay", "b")]);
+    let (dir, mut b) = join(&s);
+    let (remote, mut peer) = join(&s);
+    let before = b.tracks["left/empty/"].base.as_ref().unwrap().step.rev;
+    let id = directory_id(&remote.path().join("left/empty")).unwrap();
+    bucket.lock().unwrap().requests.clear();
+    fs::rename(
+        dir.path().join("left/empty"),
+        dir.path().join("right/empty"),
+    )
+    .unwrap();
+    b.sync(&s);
+    assert_eq!(b.error, None);
+    peer.sync(&s);
+    assert_eq!(peer.error, None);
+    assert_eq!(
+        directory_id(&remote.path().join("right/empty")).unwrap(),
+        id
+    );
+    assert!(!remote.path().join("left/empty").exists());
+    assert_eq!(
+        peer.tracks["right/empty/"]
+            .base
+            .as_ref()
+            .unwrap()
+            .step
+            .parents,
+        [before]
+    );
+    assert_server_moves(&bucket, 0);
+}
+
+#[test]
+#[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
+fn move_tree_leaves_excluded_peer_files_at_source() {
+    let (s, bucket) = seeded(&[
+        (".ignore", "private/*.tmp\n"),
+        ("private/item", "data"),
+        ("public/keep", "keep"),
+    ]);
+    let (dir, mut b) = join(&s);
+    let (remote, mut peer) = join(&s);
+    let private = remote.path().join("private/peer.tmp");
+    fs::write(&private, "local").unwrap();
+    assert_eq!(
+        fs::read(remote.path().join("private/item")).unwrap(),
+        b"data"
+    );
+    bucket.lock().unwrap().requests.clear();
+    fs::rename(dir.path().join("private"), dir.path().join("public/moved")).unwrap();
+    b.sync(&s);
+    assert_eq!(b.error, None);
+    for _ in 0..2 {
+        peer.sync(&s);
+        assert_eq!(peer.error, None);
+    }
+    assert_eq!(fs::read(private).unwrap(), b"local");
+    assert_eq!(
+        fs::read(remote.path().join("public/moved/item")).unwrap(),
+        b"data"
+    );
+    assert!(!remote.path().join("public/moved/peer.tmp").exists());
+    assert!(
+        !bucket
+            .lock()
+            .unwrap()
+            .objects
+            .keys()
+            .any(|k| k.ends_with("peer.tmp"))
+    );
+    assert_server_moves(&bucket, 1);
+}
+
+#[test]
+#[ignore = "requires Windows Cloud Files service and an NTFS temporary directory"]
+fn move_tree_does_not_detach_a_rule_from_private_peer_files() {
+    let (s, bucket) = seeded(&[
+        (".ignore", "private/*.tmp\n"),
+        ("private/.ignore", "*.log\n"),
+        ("private/item", "data"),
+        ("public/keep", "keep"),
+    ]);
+    let (dir, mut b) = join(&s);
+    let (remote, mut peer) = join(&s);
+    for name in ["private/peer.tmp", "private/peer.log"] {
+        fs::write(remote.path().join(name), "private").unwrap();
+    }
+    bucket.lock().unwrap().requests.clear();
+    fs::rename(dir.path().join("private"), dir.path().join("public/moved")).unwrap();
+    b.sync(&s);
+    assert_eq!(b.error, None);
+    peer.sync(&s);
+    assert!(
+        peer.error.as_ref().is_some_and(|e| e.contains("排除保护")),
+        "{:?}",
+        peer.error
+    );
+    assert!(remote.path().join("private/.ignore").exists());
+    assert!(!remote.path().join("public/moved/.ignore").exists());
+    assert_server_moves(&bucket, 2);
 }

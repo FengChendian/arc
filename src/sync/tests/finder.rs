@@ -527,3 +527,126 @@ fn finder_failed_read_does_not_publish_partial_data() {
     call(&mut b, &s, fetch).unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"first");
 }
+
+#[test]
+fn finder_case_rename_retains_identity_and_uses_server_copy() {
+    let (s, bucket) = protocol::seeded(&[("draft.txt", "original")]);
+    let (_tmp, mut b) = mount(&s);
+    let list = call(&mut b, &s, json!({"op":"list","id":"root"})).unwrap();
+    let old = &list["items"][0];
+    bucket.lock().unwrap().requests.clear();
+    let result=call(&mut b,&s,json!({"op":"modify","id":old["id"],"version":old["version"],"parent":"root","name":"Draft.TXT"})).unwrap();
+    assert_eq!(result["item"]["id"], old["id"]);
+    assert_eq!(result["item"]["name"], "Draft.TXT");
+    assert!(
+        b.tracks["Draft.TXT"]
+            .seen
+            .contains(old["version"].as_str().unwrap())
+    );
+    let state = bucket.lock().unwrap();
+    assert!(!state.objects.contains_key("docs/draft.txt"));
+    assert_eq!(state.objects["docs/Draft.TXT"], b"original");
+    assert!(
+        state
+            .requests
+            .iter()
+            .any(|r| r.contains("x-amz-copy-source-if-match"))
+    );
+    assert!(
+        !state
+            .requests
+            .iter()
+            .any(|r| r.starts_with("GET /shared/docs/draft.txt "))
+    );
+}
+
+#[test]
+fn finder_folder_case_rename_preserves_ids_without_body_transfers() {
+    let (s, bucket) = protocol::seeded(&[
+        ("Tree/.ignore", "*.tmp\n"),
+        ("Tree/dir/file", "unchanged"),
+        ("Tree/empty/", ""),
+    ]);
+    let (_tmp, mut b) = mount(&s);
+    let list = call(&mut b, &s, json!({"op":"list","id":"root"})).unwrap();
+    let old = &list["items"][0];
+    bucket.lock().unwrap().requests.clear();
+    let result=call(&mut b,&s,json!({"op":"modify","id":old["id"],"version":old["version"],"parent":"root","name":"TREE","folder":true})).unwrap();
+    assert_eq!(result["item"]["id"], old["id"]);
+    assert_eq!(result["item"]["name"], "TREE");
+    let state = bucket.lock().unwrap();
+    assert_eq!(state.objects["docs/TREE/dir/file"], b"unchanged");
+    assert!(state.objects.contains_key("docs/TREE/empty/"));
+    assert!(!state.objects.keys().any(|k| k.starts_with("docs/Tree/")));
+    assert_eq!(
+        state
+            .requests
+            .iter()
+            .filter(|r| r.contains("x-amz-copy-source-if-match"))
+            .count(),
+        2
+    );
+    assert!(!state.requests.iter().any(
+        |r| r.starts_with("GET /shared/docs/Tree/") || r.starts_with("GET /shared/docs/TREE/")
+    ));
+}
+
+#[test]
+fn finder_moves_files_and_trees_to_another_parent_without_body_transfers() {
+    let (s, bucket) = protocol::seeded(&[
+        ("draft", "hello"),
+        ("tree/sub/data", "body"),
+        ("tree/.ignore", "*.log\n"),
+        ("tree/empty/", ""),
+        ("target/keep", "keep"),
+    ]);
+    let (_tmp, mut b) = mount(&s);
+    let list = call(&mut b, &s, json!({"op":"list","id":"root"})).unwrap();
+    let item = |name: &str| {
+        list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    let parent = item("target");
+    let original = b.tracks["tree/sub/data"].base.as_ref().unwrap().step.rev;
+    bucket.lock().unwrap().requests.clear();
+    for (src, is_dir) in [("draft", false), ("tree", true)] {
+        let old = item(src);
+        let request = json!({"op":"modify","id":old["id"],"version":old["version"],
+            "parent":parent["id"],"name":src,"folder":is_dir});
+        let moved = call(&mut b, &s, request).unwrap();
+        assert_eq!(moved["item"]["id"], old["id"]);
+        assert_eq!(moved["item"]["parent"], parent["id"]);
+    }
+    assert_eq!(
+        b.tracks["target/tree/sub/data"]
+            .base
+            .as_ref()
+            .unwrap()
+            .step
+            .parents,
+        [original]
+    );
+    let state = bucket.lock().unwrap();
+    assert_eq!(state.objects["docs/target/draft"], b"hello");
+    assert_eq!(state.objects["docs/target/tree/sub/data"], b"body");
+    assert!(state.objects.contains_key("docs/target/tree/empty/"));
+    assert_eq!(
+        state
+            .requests
+            .iter()
+            .filter(|r| r.contains("x-amz-copy-source-if-match"))
+            .count(),
+        3
+    );
+    assert!(
+        !state
+            .requests
+            .iter()
+            .any(|r| r.starts_with("GET /shared/docs/") && !r.contains("/.arcsync/"))
+    );
+}

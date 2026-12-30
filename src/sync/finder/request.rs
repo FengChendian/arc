@@ -205,9 +205,10 @@ impl Binding {
         }
         let same = source.as_ref() == Some(&dest);
         if !same
-            && c.items
-                .keys()
-                .any(|k| fold(k.trim_end_matches('/')) == fold(dest.trim_end_matches('/')))
+            && c.items.keys().any(|k| {
+                fold(k.trim_end_matches('/')) == fold(dest.trim_end_matches('/'))
+                    && !(source.as_ref() == Some(k) && k.to_lowercase() == dest.to_lowercase())
+            })
         {
             return Err(EXISTS);
         }
@@ -230,23 +231,47 @@ impl Binding {
             }
             // Copy every destination before queuing any source deletion.
             // The shared transfer planner publishes writes before tombstones.
-            let tmp = tempfile::tempdir().map_err(|_| LOCAL)?;
+            let dir = self.history_dir()?;
             for key in &keys {
                 let new = format!("{dest}{}", &key[src.len()..]);
-                let content = if key.ends_with('/') {
-                    Content::Dir
+                let rule = if local::rule_file(key)
+                    && local::rule_file(&new)
+                    && (r.folder || r.path.is_none())
+                {
+                    Some(self.tracks[key].rule_text.clone().ok_or(history::BAD)?)
                 } else {
-                    let download = tmp.path().join(Uuid::new_v4().to_string());
-                    let path = match r.path.as_deref().filter(|_| !r.folder) {
-                        Some(path) => path,
-                        None => {
-                            self.fetch_version(&storage, key, &download)?;
-                            &download
-                        }
-                    };
-                    self.stage_file(&new, path, Some(key))?
+                    None
                 };
-                self.observe_provider(&new, content)?;
+                let content =
+                    if r.folder || rule.is_some() || !local::rule_file(&new) && r.path.is_none() {
+                        None
+                    } else {
+                        let tmp = tempfile::tempdir().map_err(|_| LOCAL)?;
+                        let download = tmp.path().join(Uuid::new_v4().to_string());
+                        let path = match r.path.as_deref().filter(|_| !r.folder) {
+                            Some(path) => path,
+                            None => {
+                                self.fetch_version(&storage, key, &download)?;
+                                &download
+                            }
+                        };
+                        Some(self.stage_file(&new, path, Some(key))?)
+                    };
+
+                let head = self.tracks[key].base.clone().ok_or(STALE)?;
+                let t = self
+                    .tracks
+                    .entry(new.clone())
+                    .or_insert_with(|| Track::new(&new));
+                t.observe_rename(key, &head, self.drive_id)?;
+                if rule.is_some() {
+                    t.rule_text = rule;
+                }
+                if let Some(content) = content {
+                    t.observe(content, self.drive_id);
+                }
+                t.check()?;
+                t.save(&dir)?;
             }
             for (key, item) in &c.items {
                 if key == src || (r.folder && key.starts_with(src)) {

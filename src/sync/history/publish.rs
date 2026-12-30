@@ -62,7 +62,15 @@ pub(in crate::sync) async fn recover(
         }
         let stat = io.op.object(object).await?;
         let last = i.steps.last().ok_or(BAD)?;
-        let event = if confirm(io, object, &last.content, stat.as_ref()).await? {
+        // A durable copy receipt lets the owner finish a lost commit without
+        // downloading the destination to hash it again.
+        let copied = owned
+            && last.renamed_from.is_some()
+            && stat.as_ref().is_some_and(|o| {
+                t.flight.as_ref().and_then(|f| f.copied_etag.as_ref()) == Some(&o.version.0)
+                    && o.version.1 == last.content.size()
+            });
+        let event = if copied || confirm(io, object, &last.content, stat.as_ref()).await? {
             Event::Commit {
                 op: i.op,
                 rev: last.rev,
@@ -106,7 +114,11 @@ pub(in crate::sync) async fn publish(
     let target = intent.steps.last().ok_or(BAD)?.clone();
     let op = intent.op;
     let original = io.op.object(object).await?;
-    t.flight = Some(Flight { op, sent: false });
+    t.flight = Some(Flight {
+        op,
+        sent: false,
+        copied_etag: None,
+    });
     t.save(dir)?;
     if !before(&log.graph, original.as_ref()) {
         return Err(RETRY);
@@ -150,7 +162,7 @@ pub(in crate::sync) async fn publish(
         let result: Result<Option<String>> = async {
             match &target.content {
                 Content::Deleted => {
-                    if path.try_exists().map_err(|_| LOCAL)? {
+                    if local::exists_key(path, &d.track.key)? {
                         return Err(DRIVE_BUSY);
                     }
                     let tag = intent.before.as_deref().ok_or(BAD)?;
@@ -169,6 +181,26 @@ pub(in crate::sync) async fn publish(
                 Content::Dir => {
                     d.send(io.op).await?;
                     Ok(Some(io.op.create_marker(object).await?))
+                }
+                Content::File { size, .. } if target.renamed_from.is_some() => {
+                    let src = target.renamed_from.as_ref().ok_or(BAD)?;
+                    let prefix = object.strip_suffix(&d.track.key).ok_or(BAD)?;
+                    let source = format!("{prefix}{}", src.key);
+                    if intent.before.is_some()
+                        || !io
+                            .op
+                            .object(&source)
+                            .await?
+                            .is_some_and(|o| o.version.0 == src.etag && o.version.1 == *size)
+                    {
+                        return Err(RETRY);
+                    }
+                    let tag = io
+                        .copy_file(object, &source, &src.etag, *size, &mut d)
+                        .await?;
+                    d.track.flight.as_mut().ok_or(BAD)?.copied_etag = Some(tag.clone());
+                    d.track.save(dir)?;
+                    Ok(Some(tag))
                 }
                 Content::File { .. } => Ok(Some(
                     io.write_file(object, path, intent.before.as_deref(), None, Some(&mut d))

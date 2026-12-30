@@ -144,6 +144,62 @@ impl Mock {
         {
             return response(412, "<Error><Code>PreconditionFailed</Code></Error>");
         }
+        if let Some(src) = headers.get("x-amz-copy-source") {
+            let Some(src) = src
+                .to_str()
+                .ok()
+                .and_then(|p| p.strip_prefix(&format!("/{}/", self.name)))
+            else {
+                return response(400, "");
+            };
+            let Some(data) = bucket.objects.get(&percent_decode_path(src)) else {
+                return response(404, "");
+            };
+            if !headers
+                .get("x-amz-copy-source-if-match")
+                .is_some_and(|v| v == tag(data).as_str())
+            {
+                return response(412, "");
+            }
+            if let Some(id) = args.get("uploadId") {
+                let Some((start, end)) = headers
+                    .get("x-amz-copy-source-range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.strip_prefix("bytes="))
+                    .and_then(|s| s.split_once('-'))
+                else {
+                    return response(400, "");
+                };
+                let Some(part) = data
+                    .get(start.parse().unwrap_or(usize::MAX)..=end.parse().unwrap_or(usize::MAX))
+                else {
+                    return response(416, "");
+                };
+                let part = part.to_vec();
+                let res = response(
+                    200,
+                    format!(
+                        "<CopyPartResult><ETag>{}</ETag></CopyPartResult>",
+                        tag(&part)
+                    ),
+                );
+                let Some(parts) = bucket.uploads.get_mut(id) else {
+                    return response(404, "");
+                };
+                parts.insert(arg("partNumber").parse().unwrap(), part);
+                return res;
+            }
+            let data = data.clone();
+            let res = response(
+                200,
+                format!(
+                    "<CopyObjectResult><ETag>{}</ETag></CopyObjectResult>",
+                    tag(&data)
+                ),
+            );
+            bucket.objects.insert(key, data);
+            return res;
+        }
         if let Some(id) = args.get("uploadId") {
             let Some(parts) = bucket.uploads.get_mut(id) else {
                 return response(404, "");

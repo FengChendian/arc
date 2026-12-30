@@ -361,6 +361,36 @@ pub(in crate::sync) async fn read_log(
     })
 }
 impl Log {
+    // Import missing ancestors in parent-first order. Reusing an old name
+    // (A -> B -> A) must retain its tombstone without duplicating shared nodes.
+    pub(in crate::sync) fn inherit(&self, source: &Track, rev: Uuid) -> Result<Vec<Step>> {
+        let (graph, _) = replay(&source.seen, self.repo, &source.key)?;
+        if graph.rev() != Some(rev) || graph.head != source.base || graph.pending.is_some() {
+            return Err(RETRY);
+        }
+        let mut todo = vec![(rev, false)];
+        let mut added = BTreeSet::new();
+        let mut steps = vec![];
+        while let Some((id, visited)) = todo.pop() {
+            if added.contains(&id) {
+                continue;
+            }
+            let step = graph.nodes.get(&id).ok_or(BAD)?;
+            if let Some(existing) = self.graph.nodes.get(&id) {
+                if existing != step {
+                    return Err(BAD);
+                }
+            } else if visited {
+                added.insert(id);
+                steps.push(step.clone())
+            } else {
+                todo.push((id, true));
+                todo.extend(step.parents.iter().map(|p| (*p, false)));
+            }
+        }
+        Ok(steps)
+    }
+
     pub(in crate::sync) async fn index(
         &mut self,
         op: &Session,

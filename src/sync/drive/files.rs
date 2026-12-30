@@ -115,6 +115,93 @@ pub(in crate::sync) fn remove_clean(
     Ok(())
 }
 
+impl Binding {
+    pub(in crate::sync) fn moved_directories(
+        &self,
+        tree: &local::Tree,
+    ) -> Result<BTreeMap<String, (String, Head)>> {
+        let mut missing = BTreeMap::new();
+        let mut legacy = BTreeMap::new();
+        for t in self.tracks.values().filter(|t| {
+            t.key.ends_with('/')
+                && !tree.dirs.contains(&t.key)
+                && !tree.rules.excludes(&t.key)
+                && !t.excluded
+        }) {
+            let Some(head) = t.base.as_ref().filter(|h| h.etag.is_some()) else {
+                continue;
+            };
+            if let Some(id) = t.directory_id {
+                missing.insert(id, (&t.key, head));
+            } else {
+                // Before directory IDs were persisted, only a case alias
+                // can still resolve both spellings to the same NTFS entry.
+                legacy.insert(t.key.to_lowercase(), (&t.key, head));
+            }
+        }
+        let mut moved = BTreeMap::new();
+        if missing.is_empty() && legacy.is_empty() {
+            return Ok(moved);
+        }
+        for key in &tree.dirs {
+            self.control.check()?;
+            if self.versions.contains_key(key)
+                || self.tracks.get(key).is_some_and(|t| t.applying.is_some())
+            {
+                continue;
+            }
+            let id = directory_id(&self.local.join(key))?;
+            let previous = missing.get(&id).or_else(|| {
+                legacy
+                    .get(&key.to_lowercase())
+                    .filter(|(src, _)| directory_id(&self.local.join(src)).ok() == Some(id))
+            });
+            if let Some((src, head)) = previous {
+                moved.insert(key.clone(), ((*src).clone(), (*head).clone()));
+            }
+        }
+        Ok(moved)
+    }
+
+    // The identity travels with the file, even when the watcher missed both
+    // events. Equal content alone cannot distinguish a move from a new copy.
+    pub(in crate::sync) fn moved_source(
+        &self,
+        tree: &local::Tree,
+        key: &str,
+    ) -> Result<Option<(String, Head)>> {
+        let Some(p) = inspect(&attributes(&self.local.join(key))?)? else {
+            return Ok(None);
+        };
+        let src = &p.identity.key;
+        if src == key
+            || tree.files.contains(src)
+            || tree.rules.excludes(src)
+            || Some(p.identity.repo) != self.repo
+        {
+            return Ok(None);
+        }
+        let Some(head) = self.tracks.get(src).and_then(|t| t.base.as_ref()) else {
+            return Ok(None);
+        };
+        if head.etag.is_none() || Identity::new(src, p.identity.repo, head)? != p.identity {
+            return Ok(None);
+        }
+        Ok(Some((src.clone(), head.clone())))
+    }
+}
+
+fn matches_move(p: &CloudFile, step: &history::Step) -> bool {
+    p.unchanged
+        && step.renamed_from.as_ref().is_some_and(|src| {
+            src.key == p.identity.key
+                && src.rev == p.identity.rev
+                && src.etag == p.identity.etag
+                && step.content.digest() == p.identity.digest
+                && step.content.size() == p.identity.size
+        })
+}
+
 pub(in crate::sync) fn capture(
     path: &Path,
     t: &mut Track,
@@ -133,6 +220,16 @@ pub(in crate::sync) fn capture(
                 }
             }
             return Err(history::BAD);
+        }
+        if let Some(step) = t
+            .applying
+            .as_ref()
+            .map(|h| &h.step)
+            .into_iter()
+            .chain(t.tip())
+            .find(|step| matches_move(&p, step))
+        {
+            return Ok(step.content.clone());
         }
         if p.identity.key != t.key {
             check(
@@ -172,7 +269,71 @@ pub(in crate::sync) fn identity_applied(
     let Some(p) = inspect(&attributes(path)?)? else {
         return Ok(true);
     };
-    Ok(!p.clean || p.identity == Identity::new(key, repo.ok_or(history::BAD)?, head)?)
+    Ok((!p.clean && !matches_move(&p, &head.step))
+        || p.identity == Identity::new(key, repo.ok_or(history::BAD)?, head)?)
+}
+
+// A move can introduce several implicit parents before their markers
+// are processed. Reject reparse points other than managed directories.
+fn ensure_move_parent(b: &Binding, key: &str) -> Result<()> {
+    let key = key.trim_end_matches('/');
+    for (i, _) in key.match_indices('/') {
+        let path = b.local.join(&key[..i]);
+        if !path.try_exists().map_err(|_| LOCAL)? {
+            fs::create_dir(&path).map_err(|_| DRIVE_BUSY)?;
+        }
+        directory_id(&path)?;
+    }
+    Ok(())
+}
+
+// Rename the verified placeholder itself. Do not open an alias for deletion
+// or replace a different file that appeared since the directory scan.
+pub(in crate::sync) fn move_peer(
+    b: &Binding,
+    src: &str,
+    dest: &str,
+    head: &Head,
+    moved_parent: bool,
+) -> Result<()> {
+    let new = b.local.join(dest);
+    let old = if moved_parent {
+        new.clone()
+    } else {
+        b.local.join(src)
+    };
+    let repo = b.repo.ok_or(history::BAD)?;
+    let base = b
+        .tracks
+        .get(src)
+        .and_then(|t| t.base.as_ref())
+        .ok_or(DRIVE_BUSY)?;
+    let file = File::options()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | FILE_WRITE_DATA)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&old)
+        .map_err(|_| DRIVE_BUSY)?;
+    let p = inspect(&file)?.ok_or(DRIVE_BUSY)?;
+    if !p.unchanged || p.identity != Identity::new(src, repo, base)? {
+        return Err(DRIVE_BUSY);
+    }
+    if !moved_parent {
+        if Path::new(src).parent() != Path::new(dest).parent() {
+            ensure_move_parent(b, dest)?;
+        }
+        local::commit::rename_file(&file, &new)?;
+    }
+    let id = Identity::new(dest, repo, head)?;
+    if base.step.content == head.step.content {
+        return mark_uploaded(&file, &id);
+    }
+    // The peer edited the destination before this device saw the move.
+    // Restore the verified state while still denying writes, then invalidate
+    // cached ranges only if no one has edited the file since.
+    mark_uploaded(&file, &p.identity)?;
+    drop(file);
+    refresh(&new, &id, true)
 }
 
 pub(in crate::sync) fn apply(
@@ -185,7 +346,11 @@ pub(in crate::sync) fn apply(
     let path = b.local.join(key);
     let cache = b.local.join(snapshot::DIR);
     let repo = b.repo.ok_or(history::BAD)?;
-    let exists = path.try_exists().map_err(|_| LOCAL)?;
+    let exists = if head.step.content.deleted() {
+        local::exists_key(&path, key)?
+    } else {
+        path.try_exists().map_err(|_| LOCAL)?
+    };
     let current = t.tip().map(|s| &s.content);
     let target = &head.step.content;
     // A tombstone for the previous kind does not own its replacement.
@@ -218,6 +383,22 @@ pub(in crate::sync) fn apply(
         return create(&path, &Identity::new(key, repo, head)?);
     }
     let observed = inspect(&attributes(&path)?)?;
+    if observed
+        .as_ref()
+        .is_some_and(|p| p.identity.repo == repo && matches_move(p, &head.step))
+    {
+        let file = File::options()
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | FILE_WRITE_DATA)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)
+            .map_err(|_| DRIVE_BUSY)?;
+        let p = inspect(&file)?.ok_or(DRIVE_BUSY)?;
+        if p.identity.repo != repo || !matches_move(&p, &head.step) {
+            return Err(DRIVE_BUSY);
+        }
+        return mark_uploaded(&file, &Identity::new(key, repo, head)?);
+    }
     if let Some(p) = observed.filter(|p| p.clean && p.identity.key == *key) {
         if !target.deleted() && Identity::new(key, repo, head)? == p.identity {
             return Ok(());
@@ -266,4 +447,35 @@ fn conflict_names_keep_extensions_time_and_collision_suffixes() {
         conflict_name(".env", when, |_| Ok(false)).unwrap(),
         format!(".env_冲突_{stamp}")
     );
+}
+
+fn directory_handle_id(dir: &File) -> Result<u64> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(dir.as_raw_handle(), &mut info) } == 0
+        || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+    {
+        return Err(DRIVE_BUSY);
+    }
+    state(dir)?;
+    Ok((u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow))
+}
+
+pub(in crate::sync) fn directory_id(path: &Path) -> Result<u64> {
+    directory_handle_id(&attributes(path)?)
+}
+
+pub(in crate::sync) fn move_folder(b: &Binding, src: &str, dest: &str, id: u64) -> Result<()> {
+    let old = b.local.join(src.trim_end_matches('/'));
+    let new = b.local.join(dest.trim_end_matches('/'));
+    let handle = File::options()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&old)
+        .map_err(|_| DRIVE_BUSY)?;
+    ensure_move_parent(b, dest)?;
+    if directory_handle_id(&handle)? != id || local::exists_key(&new, dest)? {
+        return Err(DRIVE_BUSY);
+    }
+    local::commit::rename_file(&handle, &new)
 }

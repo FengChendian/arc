@@ -118,8 +118,15 @@ impl Transfer<'_> {
         let size = file.metadata().map_err(|_| LOCAL)?.len();
         self.control.check()?;
         let tag = if size > CHUNK as u64 {
-            self.multipart(key, &mut file, size, &digest, etag, dispatch)
-                .await?
+            self.multipart(
+                key,
+                multipart::Source::Local(&mut file),
+                size,
+                &digest,
+                etag,
+                dispatch,
+            )
+            .await?
         } else {
             self.control.start(size, 0);
             let mut bytes = Vec::with_capacity(size as usize);

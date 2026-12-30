@@ -53,7 +53,16 @@ impl Content {
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Rename {
+    pub key: String,
+    pub rev: Uuid,
+    pub etag: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Step {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed_from: Option<Rename>,
     pub rev: Uuid,
     pub parents: Vec<Uuid>,
     pub device: Uuid,
@@ -64,6 +73,7 @@ pub(super) struct Step {
 impl Step {
     pub fn new(content: Content, parents: Vec<Uuid>, device: Uuid) -> Self {
         Self {
+            renamed_from: None,
             rev: Uuid::new_v4(),
             parents,
             device,
@@ -137,6 +147,33 @@ pub(super) struct Graph {
     pub receipts: BTreeMap<Uuid, Head>,
 }
 impl Graph {
+    // An offline peer may have missed several renames and edits. Match a
+    // previously accepted revision along this file's lineage, never across
+    // a tombstone, an unrelated name's history or an ambiguous merge.
+    pub fn origin(&self, tracks: &BTreeMap<String, Track>) -> Option<String> {
+        let mut step = &self.head.as_ref()?.step;
+        let mut source: Option<&Rename> = None;
+        while !step.content.deleted() {
+            if let Some(src) = source
+                && let Some(base) = tracks.get(&src.key).and_then(|t| t.base.as_ref())
+                && &base.step == step
+                && (step.rev != src.rev || base.etag.as_ref() == Some(&src.etag))
+            {
+                return Some(src.key.clone());
+            }
+            let parent = if let Some(src) = &step.renamed_from {
+                source = Some(src);
+                src.rev
+            } else if let [parent] = step.parents.as_slice() {
+                *parent
+            } else {
+                return None;
+            };
+            step = self.nodes.get(&parent)?;
+        }
+        None
+    }
+
     pub fn rev(&self) -> Option<Uuid> {
         self.head.as_ref().map(|h| h.step.rev)
     }
@@ -152,16 +189,31 @@ impl Graph {
         {
             return Err(BAD);
         }
-        let mut added = BTreeSet::new();
+        let mut added = BTreeMap::new();
         for s in &i.steps {
+            if let Some(src) = &s.renamed_from {
+                Track::new(&src.key).check()?;
+                if src.etag.is_empty()
+                    || s.content.deleted()
+                    || src.key.ends_with('/') != key.ends_with('/')
+                    || s.parents.last() != Some(&src.rev)
+                    || added
+                        .get(&src.rev)
+                        .copied()
+                        .or_else(|| self.nodes.get(&src.rev).map(|s| &s.content))
+                        != Some(&s.content)
+                {
+                    return Err(BAD);
+                }
+            }
             if !s.content.valid(key)
                 || s.parents.len() > 2
                 || s.parents.windows(2).any(|p| p[0] == p[1])
                 || s.parents
                     .iter()
-                    .any(|p| !added.contains(p) && !self.nodes.contains_key(p))
+                    .any(|p| !added.contains_key(p) && !self.nodes.contains_key(p))
                 || self.nodes.contains_key(&s.rev)
-                || !added.insert(s.rev)
+                || added.insert(s.rev, &s.content).is_some()
             {
                 return Err(BAD);
             }

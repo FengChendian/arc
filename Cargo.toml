@@ -1,6 +1,6 @@
 [package]
 name = "arc"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 
 # Build the same Rust protocol for the extension without starting GPUI.

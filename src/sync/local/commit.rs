@@ -156,6 +156,11 @@ impl Staged<'_> {
 }
 
 #[cfg(windows)]
+pub(in crate::sync) fn rename_file(file: &File, to: &Path) -> Result<()> {
+    platform::rename(file, to).then_some(()).ok_or(DRIVE_BUSY)
+}
+
+#[cfg(windows)]
 mod platform {
     use super::*;
     use std::{
@@ -180,7 +185,7 @@ mod platform {
         Ok(file)
     }
 
-    fn rename(file: &File, to: &Path) -> bool {
+    pub(super) fn rename(file: &File, to: &Path) -> bool {
         let name: Vec<u16> = to.as_os_str().encode_wide().collect();
         let bytes = name.len() * size_of::<u16>();
         let size = size_of::<FILE_RENAME_INFO>() + bytes;

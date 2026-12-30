@@ -11,6 +11,54 @@ pub(super) fn fold(key: &str) -> String {
         .into_owned()
 }
 
+// Resolve each component of the managed key. A child of a renamed folder
+// still opens under the old spelling on case-insensitive volumes.
+pub(super) fn exists_key(path: &Path, key: &str) -> Result<bool> {
+    for component in path
+        .ancestors()
+        .take(key.trim_end_matches('/').split('/').count())
+    {
+        if !exists_exact(component)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// On case-insensitive NTFS the old spelling can still open the new file.
+// Never use the alias as the target of a tombstone.
+pub(super) fn exists_exact(path: &Path) -> Result<bool> {
+    if !path.try_exists().map_err(|_| LOCAL)? {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    if let Some(name) = path.file_name() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::{
+            Foundation::INVALID_HANDLE_VALUE,
+            Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW},
+        };
+        // Query the directory entry itself without following reparse points
+        // or enumerating an entire directory for every tombstone.
+        let path: Vec<_> = path
+            .with_file_name(name)
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
+        let mut data = WIN32_FIND_DATAW::default();
+        let handle = unsafe { FindFirstFileW(path.as_ptr(), &mut data) };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(LOCAL);
+        }
+        unsafe { FindClose(handle) };
+        return Ok(name
+            .encode_wide()
+            .eq(data.cFileName.into_iter().take_while(|c| *c != 0)));
+    }
+    Ok(true)
+}
+
 pub fn modified(meta: &fs::Metadata) -> Option<SystemTime> {
     meta.modified()
         .ok()
@@ -74,6 +122,10 @@ pub(super) struct Tree {
     pub pin_changes: std::collections::BTreeMap<String, bool>,
     #[cfg(windows)]
     pub excluded_roots: Vec<String>,
+    // (parent directory, prefix of the rule excluding a child).
+    // Store one pair per directory and rule, even for large ignored sets.
+    #[cfg(windows)]
+    pub unmanaged: BTreeSet<(String, String)>,
 }
 pub(super) fn walk(
     base: &Path,
@@ -117,7 +169,8 @@ fn scan(
                 }
                 continue;
             }
-            let excluded = inherited || tree.rules.matches(&key, meta.is_dir());
+            let source = tree.rules.exclusion_source(&key, meta.is_dir());
+            let excluded = inherited || source.is_some();
             if let Some(report) = report.as_deref_mut() {
                 if is_link(&meta) && !allow_placeholder(&item.path()).unwrap_or(false) {
                     report.skipped += 1;
@@ -132,8 +185,13 @@ fn scan(
             tree.check_exclusion(&key, &meta, excluded);
             if excluded {
                 #[cfg(windows)]
-                if meta.is_dir() || is_link(&meta) {
-                    tree.excluded_roots.push(key);
+                {
+                    if let Some(source) = source {
+                        tree.unmanaged.insert((dir.clone(), source.to_owned()));
+                    }
+                    if meta.is_dir() || is_link(&meta) {
+                        tree.excluded_roots.push(key);
+                    }
                 }
                 continue;
             }

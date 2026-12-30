@@ -27,6 +27,13 @@ impl Track {
             self.rule_text = None;
             return Ok(());
         };
+        if self
+            .rule_text
+            .as_ref()
+            .is_some_and(|text| hex::encode(Sha256::digest(text.as_bytes())) == version.digest)
+        {
+            return Ok(());
+        }
         let bytes = io
             .op
             .read_with(object)
@@ -106,7 +113,12 @@ impl Binding {
             };
             let dir = &t.key[..t.key.len() - ".ignore".len()];
             let staged;
-            let text = if !t.pending.is_empty() {
+            let text = if t.pending.last().is_some_and(|s| s.renamed_from.is_some())
+                && let Some(text) = &t.rule_text
+                && hex::encode(Sha256::digest(text.as_bytes())) == *sha256
+            {
+                text
+            } else if !t.pending.is_empty() {
                 staged = fs::read_to_string(self.staged(&t.key)).map_err(|_| LOCAL)?;
                 if hex::encode(Sha256::digest(staged.as_bytes())) != *sha256 {
                     return Err(DRIVE_BUSY);

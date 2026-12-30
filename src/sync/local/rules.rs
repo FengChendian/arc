@@ -94,25 +94,28 @@ impl Rules {
     // The nearest rule file with a match wins, including a negation.
     // Use this directly only when the ancestors have already been checked.
     pub fn matches(&self, path: &str, is_dir: bool) -> bool {
-        if !is_dir && rule_file(path) {
-            return false;
-        }
-        if self.matchers.is_empty() && self.deferred.is_empty() {
-            return false;
+        self.exclusion_source(path, is_dir).is_some()
+    }
+
+    // Keep the prefix of the winning rule so a directory move can tell
+    // whether that rule travels with the excluded entry.
+    pub(super) fn exclusion_source<'a>(&self, path: &'a str, is_dir: bool) -> Option<&'a str> {
+        if (!is_dir && rule_file(path)) || (self.matchers.is_empty() && self.deferred.is_empty()) {
+            return None;
         }
         for start in path.rmatch_indices('/').map(|(i, _)| i + 1).chain([0]) {
             let (dir, relative) = path.split_at(start);
             if self.deferred.contains_key(dir) {
-                return true;
+                return Some(dir);
             }
             if let Some(matcher) = self.matchers.get(dir) {
                 let result = matcher.matched(relative, is_dir);
                 if !result.is_none() {
-                    return result.is_ignore();
+                    return result.is_ignore().then_some(dir);
                 }
             }
         }
-        false
+        None
     }
 
     // Flat cloud keys and history entries must respect directory pruning too.

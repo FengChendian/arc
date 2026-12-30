@@ -123,7 +123,10 @@ pub(in crate::sync) fn rule_placeholder(
     repo: Option<Uuid>,
 ) -> Result<bool> {
     let p = inspect(&attributes(path)?)?.ok_or(UNSAFE)?;
-    if Some(p.identity.repo) != repo || !p.identity.key.eq_ignore_ascii_case(key) {
+    if Some(p.identity.repo) != repo
+        || !(p.identity.key.eq_ignore_ascii_case(key)
+            || (local::rule_file(key) && local::rule_file(&p.identity.key)))
+    {
         return Err(UNSAFE);
     }
     Ok(p.clean)
@@ -132,6 +135,7 @@ pub(in crate::sync) fn rule_placeholder(
 pub(super) struct CloudFile {
     pub(super) identity: Identity,
     pub(super) clean: bool,
+    pub(super) unchanged: bool,
 }
 
 pub(super) fn inspect(file: &File) -> Result<Option<CloudFile>> {
@@ -140,13 +144,13 @@ pub(super) fn inspect(file: &File) -> Result<Option<CloudFile>> {
     }
     // A variable length FileIdentity follows the fixed header. Use an
     // aligned, zeroed buffer and check the actual byte count before decoding.
-    let mut buf = [0u64; 520];
+    let mut buf = [0u64; 528];
     let mut used = 0;
     check(
         unsafe {
             CfGetPlaceholderInfo(
                 file.as_raw_handle(),
-                CF_PLACEHOLDER_INFO_BASIC,
+                CF_PLACEHOLDER_INFO_STANDARD,
                 buf.as_mut_ptr().cast(),
                 size_of_val(&buf) as u32,
                 &mut used,
@@ -154,16 +158,24 @@ pub(super) fn inspect(file: &File) -> Result<Option<CloudFile>> {
         },
         DRIVE_BUSY,
     )?;
-    let header = unsafe { &*buf.as_ptr().cast::<CF_PLACEHOLDER_BASIC_INFO>() };
-    let start = offset_of!(CF_PLACEHOLDER_BASIC_INFO, FileIdentity);
+    let header = unsafe { &*buf.as_ptr().cast::<CF_PLACEHOLDER_STANDARD_INFO>() };
+    let start = offset_of!(CF_PLACEHOLDER_STANDARD_INFO, FileIdentity);
     let end = start + header.FileIdentityLength as usize;
     if end > used as usize || end > size_of_val(&buf) {
         return Err(UNSAFE);
     }
     let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), end) };
+    let identity = Identity::decode(&bytes[start..])?;
+    let clean = header.InSyncState == CF_IN_SYNC_STATE_IN_SYNC;
+    // A name change clears InSync even for a fully online file. Trust the
+    // original content only when no bytes were modified and EOF is unchanged.
+    let unchanged = clean
+        || (header.ModifiedDataSize == 0
+            && file.metadata().map_err(|_| DRIVE_BUSY)?.len() == identity.size);
     Ok(Some(CloudFile {
-        identity: Identity::decode(&bytes[start..])?,
-        clean: header.InSyncState == CF_IN_SYNC_STATE_IN_SYNC,
+        identity,
+        clean,
+        unchanged,
     }))
 }
 

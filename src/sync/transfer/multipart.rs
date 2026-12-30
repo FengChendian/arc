@@ -25,6 +25,17 @@ struct Completed {
     tag: String,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CopySource<'a> {
+    key: &'a str,
+    etag: &'a str,
+}
+
+pub(super) enum Source<'a> {
+    Local(&'a mut fs::File),
+    Cloud(CopySource<'a>, Option<u64>),
+}
+
 enum UploadSigner<'a> {
     S3(aws::DefaultSigner),
     Oss(&'a oss::Client, oss::WriteGuard),
@@ -42,11 +53,43 @@ impl Client<'_> {
         body: Vec<u8>,
         condition: Option<Option<&str>>,
     ) -> Result<Response<Buffer>> {
+        self.request(method, query, body, condition, None).await
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        query: &str,
+        body: Vec<u8>,
+        condition: Option<Option<&str>>,
+        copy: Option<(CopySource<'_>, Option<(u64, u64)>)>,
+    ) -> Result<Response<Buffer>> {
+        let url = if query.is_empty() {
+            self.url.clone()
+        } else {
+            format!("{}?{query}", self.url)
+        };
         let mut builder = Request::builder()
             .method(method)
-            .uri(format!("{}?{query}", self.url))
+            .uri(url)
             .header("content-length", body.len());
-        if condition.is_some() {
+        if let Some((CopySource { key, etag }, range)) = copy {
+            let service = if self.op.oss.is_some() { "oss" } else { "amz" };
+            let src = format!(
+                "/{}/{}",
+                self.op.storage.bucket,
+                opendal::raw::percent_encode_path(key)
+            );
+            builder = builder
+                .header(format!("x-{service}-copy-source"), src)
+                .header(format!("x-{service}-copy-source-if-match"), etag);
+            if let Some((first, last)) = range {
+                builder = builder.header(
+                    format!("x-{service}-copy-source-range"),
+                    format!("bytes={first}-{last}"),
+                );
+            }
+        } else if condition.is_some() {
             builder = builder.header("content-type", "application/xml");
         }
         let request = match &self.signer {
@@ -92,6 +135,16 @@ impl Client<'_> {
         }
     }
 }
+// S3 can return HTTP 200 with an embedded Error. Require a copy receipt.
+fn copy_tag(res: &Response<Buffer>) -> Result<String> {
+    let completed: Completed = quick_xml::de::from_reader(res.body().to_bytes().as_ref())
+        .map_err(|_| SyncError::Network)?;
+    if completed.tag.is_empty() {
+        return Err(SyncError::Network);
+    }
+    Ok(completed.tag)
+}
+
 fn query(id: &str) -> String {
     url::form_urlencoded::Serializer::new(String::new())
         .append_pair("uploadId", id)
@@ -99,10 +152,32 @@ fn query(id: &str) -> String {
         .replace('+', "%20")
 }
 impl Transfer<'_> {
+    pub(in crate::sync) async fn copy_file(
+        &self,
+        key: &str,
+        source: &str,
+        etag: &str,
+        size: u64,
+        dispatch: &mut history::Dispatch<'_>,
+    ) -> Result<String> {
+        self.multipart(
+            key,
+            Source::Cloud(
+                CopySource { key: source, etag },
+                (size > 1024 * 1024 * 1024).then_some(256 * 1024 * 1024),
+            ),
+            size,
+            dispatch.digest,
+            None,
+            Some(dispatch),
+        )
+        .await
+    }
+
     pub(super) async fn multipart(
         &self,
         key: &str,
-        file: &mut fs::File,
+        mut source: Source<'_>,
         size: u64,
         digest: &str,
         base: Option<&str>,
@@ -146,10 +221,29 @@ impl Transfer<'_> {
             url,
             signer,
         };
-        let path = self
-            .cache
-            .join(format!("upload-{}.json", self.cache_key(key)));
-        let part_size = (CHUNK as u64).max(size.div_ceil(10000));
+        // A single CopyObject has a smaller limit on OSS. Larger objects use
+        // server-side range copies with the same source condition on every part.
+        let (cache_name, chunk) = match &source {
+            Source::Cloud(src, part_size) => {
+                let Some(chunk) = part_size else {
+                    self.control.check()?;
+                    dispatch.ok_or(UNSAFE)?.send(self.op).await?;
+                    let res = client
+                        .request("PUT", "", vec![], Some(None), Some((*src, None)))
+                        .await?;
+                    let tag = copy_tag(&res)?;
+                    if let UploadSigner::Oss(oss, guard) = &client.signer {
+                        guard.verify(oss, self.op, key, res.headers(), &tag).await?;
+                    }
+                    return Ok(tag);
+                };
+                let id = self.cache_key(&format!("{key}\0{}\0{}", src.key, src.etag));
+                (format!("copy-{id}.json"), *chunk)
+            }
+            Source::Local(_) => (format!("upload-{}.json", self.cache_key(key)), CHUNK as u64),
+        };
+        let path = self.cache.join(cache_name);
+        let part_size = chunk.max(size.div_ceil(10000));
         let mut state = load::<Upload>(&path)?;
         if let Some(s) = &state
             && (s.digest != digest
@@ -181,22 +275,40 @@ impl Transfer<'_> {
         let result = async {
             checkpoint(&path, &upload)?;
             let mut offset = (upload.parts.len() as u64 * part_size).min(size);
-            file.seek(SeekFrom::Start(offset)).map_err(|_| LOCAL)?;
+            if let Source::Local(file) = &mut source {
+                file.seek(SeekFrom::Start(offset)).map_err(|_| LOCAL)?;
+            }
             self.control.start(size, offset);
             while offset < size {
                 self.control.check()?;
                 let n = part_size.min(size - offset);
-                let mut buf = vec![0; n as usize];
-                file.read_exact(&mut buf).map_err(|_| LOCAL)?;
                 let request = format!("partNumber={}&{q}", upload.parts.len() + 1);
-                let res = client.send("PUT", &request, buf, None).await?;
-                let tag = res
-                    .headers()
-                    .get("etag")
-                    .and_then(|v| v.to_str().ok())
-                    .filter(|v| !v.is_empty())
-                    .ok_or("云端未返回分片版本")?;
-                upload.parts.push(tag.to_owned());
+                let tag = match &mut source {
+                    Source::Cloud(src, _) => {
+                        let res = client
+                            .request(
+                                "PUT",
+                                &request,
+                                vec![],
+                                None,
+                                Some((*src, Some((offset, offset + n - 1)))),
+                            )
+                            .await?;
+                        copy_tag(&res)?
+                    }
+                    Source::Local(file) => {
+                        let mut buf = vec![0; n as usize];
+                        file.read_exact(&mut buf).map_err(|_| LOCAL)?;
+                        let res = client.send("PUT", &request, buf, None).await?;
+                        res.headers()
+                            .get("etag")
+                            .and_then(|v| v.to_str().ok())
+                            .filter(|v| !v.is_empty())
+                            .ok_or("云端未返回分片版本")?
+                            .to_owned()
+                    }
+                };
+                upload.parts.push(tag);
                 checkpoint(&path, &upload)?;
                 self.control.advance(n);
                 offset += n;
@@ -246,4 +358,45 @@ impl Transfer<'_> {
         }
         Ok(tag)
     }
+}
+
+#[cfg(all(test, feature = "sandbox"))]
+#[test]
+fn sandbox_multipart_copy_checks_source_and_assembles_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut profile = crate::sandbox::profile();
+    profile.bucket = Uuid::new_v4().to_string();
+    run(&profile, async |op| {
+        let control = Control::default();
+        let io = Transfer {
+            op: &op,
+            cache: dir.path(),
+            control: &control,
+        };
+        let key = "data/目录/a +%.txt";
+        let data = "123456789ab";
+        op.write(key, data).await.map_err(remote)?;
+        let tag = op.object(key).await?.unwrap().version.0;
+        for etag in ["stale", &tag] {
+            let result = io
+                .multipart(
+                    "data/new",
+                    Source::Cloud(CopySource { key, etag }, Some(4)),
+                    data.len() as u64,
+                    &fingerprint(data.as_bytes()),
+                    None,
+                    None,
+                )
+                .await;
+            if etag == "stale" {
+                assert_eq!(result, Err(CONFLICT));
+                assert!(op.object("data/new").await?.is_none());
+            } else {
+                result?;
+                assert_eq!(op.read("data/new").await.unwrap().to_vec(), data.as_bytes());
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
 }
